@@ -154,7 +154,10 @@ fn run(args: Vec<String>) -> Result<Value, Failure> {
         locks: foamy_helper::lock::runtime_dir("foamy-zendesk").map_err(|error| error.to_string()),
     };
     match command {
-        "auth-status" => account.status(),
+        "auth-status" => {
+            let _ = state_dir();
+            account.status()
+        }
         "auth-logout" => account.logout(),
         "fetch" => {
             let mut reply = tickets::fetch(&account, &known_from_stdin())?;
@@ -164,6 +167,7 @@ fn run(args: Vec<String>) -> Result<Value, Failure> {
         }
         "auth-login" => {
             let port = oauth::validate_port(option(rest, "--port").ok_or_else(usage)?)?;
+            let _ = state_dir();
             account.login(port, LOGIN_WAIT, |url| {
                 let _ = json::print_line(&value!({"event": "authorize", "url": url}));
             })

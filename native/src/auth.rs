@@ -39,6 +39,10 @@ const REFRESH_WAIT: Duration = Duration::from_secs(15);
 /// keyring read and write, normally well under a second.
 const LOGOUT_WAIT: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 8 * 1024;
+/// Cap on `user.name`, `user.email` and tokens stored in the keyring record so
+/// the serialized JSON always stays well within `vault::MAX_SECRET` (64 KiB).
+const MAX_USER_TEXT: usize = 256;
+const MAX_TOKEN: usize = 16 * 1024;
 
 pub struct Account<'a> {
     pub client_id: String,
@@ -142,8 +146,14 @@ fn text(value: &Value, key: &str) -> Option<String> {
 fn tokens_from(reply: &Value, user: Option<&Value>) -> Result<Value, Failure> {
     let access = text(reply, "access_token")
         .ok_or_else(|| Failure::coded("HTTP", "Zendesk sent no access token."))?;
+    if access.len() > MAX_TOKEN {
+        return Err(Failure::coded("HTTP", "Zendesk sent an oversized reply."));
+    }
     let mut record = json!({"access_token": access});
     if let Some(refresh) = text(reply, "refresh_token") {
+        if refresh.len() > MAX_TOKEN {
+            return Err(Failure::coded("HTTP", "Zendesk sent an oversized reply."));
+        }
         record["refresh_token"] = json!(refresh);
     }
     if let Some(seconds) = reply.get("expires_in").and_then(Value::as_u64) {
@@ -189,8 +199,8 @@ impl Account<'_> {
             200 => {
                 let user = &reply.body["user"];
                 Ok(json!({
-                    "name": text(user, "name").unwrap_or_default(),
-                    "email": text(user, "email").unwrap_or_default(),
+                    "name": crate::text::short(&text(user, "name").unwrap_or_default(), MAX_USER_TEXT),
+                    "email": crate::text::short(&text(user, "email").unwrap_or_default(), MAX_USER_TEXT),
                 }))
             }
             401 => Err(Failure::coded("UNAUTHORIZED", "Zendesk refused the token.")),
@@ -2129,5 +2139,64 @@ mod tests {
         }
         assert!(seen.lock().unwrap().is_empty());
         cleanup(root);
+    }
+
+    #[test]
+    fn oversized_user_fields_are_capped_within_the_keyring_secret_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let huge_name = "N".repeat(50_000);
+        let huge_email = format!("{}@acme.com", "e".repeat(50_000));
+        let (base, _) = fake(Box::new(move |method, path, _| match (method, path) {
+            ("POST", "/oauth/tokens") => (
+                200,
+                json!({"access_token": "A1", "refresh_token": "R1", "expires_in": 1800}),
+            ),
+            ("GET", "/api/v2/users/me.json") => (
+                200,
+                json!({"user": {"name": huge_name, "email": huge_email}}),
+            ),
+            _ => (404, json!({})),
+        }));
+        let dir = Dir(std::env::temp_dir().join(format!(
+            "foamy-zendesk-test-{}-huge-user",
+            std::process::id()
+        )));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let script = dir.0.join("secret-tool");
+        std::fs::write(&script, include_str!("../tests/fake-secret-tool.sh")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tool =
+            crate::vault::SecretTool::with_program(script.into(), "acme.zendesk.com", "foamy");
+        let acc = Account {
+            client_id: "foamy".into(),
+            client: Client::new(base, Duration::from_secs(5)),
+            vault: &tool,
+            locks: Ok(dir.0.clone()),
+        };
+        let port = free_port();
+        let reply = acc
+            .login(port, Duration::from_secs(5), |url| {
+                let state = query(url, "state");
+                std::thread::spawn(move || {
+                    browser(port, format!("/callback?code=c1&state={state}"));
+                });
+            })
+            .unwrap();
+        let expected_name = format!("{}…", "N".repeat(256));
+        let expected_email = format!("{}…", "e".repeat(256));
+        assert_eq!(reply["user"]["name"].as_str(), Some(expected_name.as_str()));
+        assert_eq!(
+            reply["user"]["email"].as_str(),
+            Some(expected_email.as_str())
+        );
+        // Stored JSON fits well within MAX_SECRET, so status() and access_token() succeed.
+        assert_eq!(acc.access_token().unwrap(), "A1");
+        let checked = acc.status().unwrap();
+        assert_eq!(checked["state"], "signed_in");
+        assert_eq!(
+            checked["user"]["name"].as_str(),
+            Some(expected_name.as_str())
+        );
     }
 }

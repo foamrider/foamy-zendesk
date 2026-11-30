@@ -4,6 +4,7 @@ var schedulePattern = "^$|^(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:(?:[01][0-9]|2[0-3
 var dayKeys = ["scheduleMonday", "scheduleTuesday", "scheduleWednesday", "scheduleThursday", "scheduleFriday", "scheduleSaturday", "scheduleSunday"]
 // `acme`, `acme.zendesk.com` or `https://acme.zendesk.com/`; the helper normalizes it.
 var addressPattern = "^$|^(https://)?[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.]zendesk[.]com)?/?$"
+var clientIdPattern = "^$|^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}$"
 var defaultPort = 47823
 var refreshChoices = [60, 120, 300, 600, 900]
 var dayLabels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -25,10 +26,10 @@ var fields = [
 })).concat([
   // Zendesk connection. Nothing secret: the OAuth tokens live in the keyring.
   { key: "zendeskAddress", type: "string", defaultValue: "", maxLength: 100, pattern: addressPattern },
-  { key: "oauthClientId", type: "string", defaultValue: "", maxLength: 128, pattern: "^$|^[A-Za-z0-9_.-]{1,128}$" },
+  { key: "oauthClientId", type: "string", defaultValue: "", maxLength: 128, pattern: clientIdPattern },
   // Empty: the default port. It must match the OAuth client's redirect URL.
   { key: "oauthPort", type: "string", defaultValue: "", maxLength: 5, pattern: "^$|^[0-9]{4,5}$" },
   { key: "refreshSeconds", type: "integer", defaultValue: 60, min: 60, max: 900, step: 60 }
 ])
 
-if (typeof module !== "undefined") module.exports = { fields: fields, dayKeys: dayKeys, dayLabels: dayLabels, schedulePattern: schedulePattern, addressPattern: addressPattern, defaultPort: defaultPort, refreshChoices: refreshChoices }
+if (typeof module !== "undefined") module.exports = { fields: fields, dayKeys: dayKeys, dayLabels: dayLabels, schedulePattern: schedulePattern, addressPattern: addressPattern, clientIdPattern: clientIdPattern, defaultPort: defaultPort, refreshChoices: refreshChoices }

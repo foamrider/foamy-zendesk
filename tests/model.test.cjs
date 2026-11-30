@@ -1,6 +1,17 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const Model = require('../Model.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const FoamyText = require('../kit/node-loader.cjs').load('FoamyText');
+const modelFile = path.join(__dirname, '..', 'Model.js');
+const modelModule = { exports: {} };
+vm.compileFunction(
+  fs.readFileSync(modelFile, 'utf8').replace(/^\s*\.(?:pragma|import)\b.*$/gm, ''),
+  ['module', 'exports', 'FoamyText'],
+  { filename: modelFile },
+)(modelModule, modelModule.exports, FoamyText);
+const Model = modelModule.exports;
 const Fixtures = require('../preview/Fixtures.js');
 // Compare objects as plain data (drops undefined fields).
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -515,10 +526,18 @@ test('a notification button reads up to the comment it showed, never back', () =
   assert.equal(Model.markReadUpTo(state, '4818', 1.5), false);
 });
 
-test('notification text is escaped markup on one line', () => {
+test('notification text and summary fold to one line, cap without splitting surrogates, and escape only body markup', () => {
   assert.equal(Model.notificationText('Tom & <b>Jerry</b>\n\nhi', 100), 'Tom &amp; &lt;b&gt;Jerry&lt;/b&gt; hi');
   assert.equal(Model.notificationText('abcdefghij', 6), 'abcde…');
   assert.equal(Model.notificationText(null, 6), '');
+  // Surrogate pair right at the cut boundary: must never leave a lone high surrogate.
+  const cutEmoji = Model.notificationText('abcd😀ef', 6);
+  assert.equal(cutEmoji, 'abcd😀…');
+  assert.doesNotMatch(cutEmoji, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  assert.equal(Model.notificationText('abcd😀ef', 5), 'abcd…');
+  assert.equal(Model.notificationSummary('Line 1\n\nLine 2 & <tag>', 120), 'Line 1 Line 2 & <tag>');
+  assert.equal(Model.notificationSummary('   \n\t  ', 120), '');
+  assert.equal(Model.notificationSummary('abcd😀ef', 5), 'abcd…');
 });
 
 test('the settings schema agrees with the manifest; its patterns refuse bad values', () => {
@@ -532,7 +551,7 @@ test('the settings schema agrees with the manifest; its patterns refuse bad valu
     [new RegExp(Schema.schedulePattern), ['', '08:00-16:00', '22:00-02:00', '00:00-24:00'], ['8:00-16:00', '24:00-01:00', '08:00']],
     [new RegExp(Schema.addressPattern), ['', 'acme', 'ACME.zendesk.com', 'https://acme.zendesk.com/'],
       ['evil.com', 'acme.zendesk.com.evil', 'http://acme', '-acme', 'acme x']],
-    [pattern('oauthClientId'), ['foamy-test', 'a.b_c'], ['a b', 'x'.repeat(129)]],
+    [pattern('oauthClientId'), ['', 'foamy-test', 'a.b_c', '_foamy.1'], ['a b', 'x'.repeat(129), '-x', '--help', '--unlock']],
     [pattern('oauthPort'), ['', '47823'], ['80a', '123456']],
   ];
   for (const [re, accepted, refused] of rows) {

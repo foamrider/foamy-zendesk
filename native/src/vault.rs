@@ -23,7 +23,9 @@ use foamy_helper::child::Bounded;
 const SERVICE: &str = "foamy-zendesk";
 /// secret-tool may wait for a keyring unlock prompt.
 const TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_SECRET: usize = 64 * 1024;
+pub const MAX_SECRET: usize = 64 * 1024;
+/// Leaves room under [`MAX_SECRET`] for `secret-tool search`'s item headers.
+const MAX_STORED: usize = MAX_SECRET - 4096;
 
 pub fn unavailable(detail: &str) -> Failure {
     let detail = detail.lines().next().unwrap_or("").trim();
@@ -72,6 +74,15 @@ impl SecretTool {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_program(program: OsString, host: &str, client_id: &str) -> SecretTool {
+        SecretTool {
+            program,
+            host: host.into(),
+            client_id: client_id.into(),
+        }
+    }
+
     fn command(&self, verb: &str) -> Bounded {
         let mut command = Bounded::new(&self.program).arg(verb);
         if verb == "store" {
@@ -79,6 +90,7 @@ impl SecretTool {
         }
         command
             .args([
+                "--",
                 "service",
                 SERVICE,
                 "host",
@@ -159,6 +171,9 @@ impl Vault for SecretTool {
     }
 
     fn put(&self, secret: &str) -> Result<(), Failure> {
+        if secret.len() > MAX_STORED {
+            return Err(unavailable("secret-tool's answer was too long"));
+        }
         let output = SecretTool::run(self.command("store").stdin(secret.as_bytes().to_vec()))?;
         if output.success() {
             Ok(())
@@ -214,6 +229,9 @@ impl Vault for Memory {
         }
     }
     fn put(&self, secret: &str) -> Result<(), Failure> {
+        if secret.len() > MAX_STORED {
+            return Err(unavailable("secret-tool's answer was too long"));
+        }
         if self.is_locked() {
             return Err(unavailable("Cannot create an item in a locked collection"));
         }
@@ -339,7 +357,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("item")).unwrap(), secret);
         assert_eq!(tool.get().unwrap().as_deref(), Some(secret));
         // The exact argv of both runs: the secret is in neither.
-        let attributes = "service foamy-zendesk host acme.zendesk.com client foamy";
+        let attributes = "-- service foamy-zendesk host acme.zendesk.com client foamy";
         assert_eq!(
             std::fs::read_to_string(dir.join("log")).unwrap(),
             format!(
@@ -359,6 +377,20 @@ mod tests {
             "{}",
             failure.message
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `SecretTool` passes `--` before its attribute pairs so a value starting
+    /// with `-` can never be parsed as a `secret-tool` option (e.g. `--help`
+    /// exiting 0 without storing anything).
+    #[test]
+    fn attributes_follow_end_of_options_marker() {
+        let (dir, tool) = fake("dash");
+        set(&dir, false, false);
+        let dashed = SecretTool::with_program(tool.program.clone(), "acme.zendesk.com", "--help");
+        let secret = r#"{"access_token":"S3CRET"}"#;
+        dashed.put(secret).unwrap();
+        assert_eq!(dashed.get().unwrap().as_deref(), Some(secret));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

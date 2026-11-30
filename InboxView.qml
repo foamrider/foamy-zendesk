@@ -37,7 +37,7 @@ PanelKeyCatcher {
   readonly property alias list: ticketList
   readonly property alias pane: ticketPane
   readonly property alias overview: ticketOverview
-  readonly property alias cursor: cursor
+  readonly property alias cursor: navCursor
   readonly property alias band: heroBand
   readonly property alias repeater: ticketRows
   readonly property alias settingsPage: settingsView
@@ -49,13 +49,15 @@ PanelKeyCatcher {
   readonly property int markAllStop: 0
   // The ⋯ button (Snooze and Settings are in its menu), or the cog.
   readonly property int settingsStop: 1
-  readonly property int firstTicketStop: 2
+  readonly property int emptyStop: 2
+  readonly property bool emptyButtonShown: emptyState.visible && (emptyState.settingsOffered || emptyState.action !== "")
+  readonly property int firstTicketStop: emptyButtonShown ? 3 : 2
   readonly property int stopsPerTicket: wide ? 1 : 3
   readonly property int paneFirstStop: firstTicketStop + TicketStore.count * stopsPerTicket
   readonly property int paneStops: !paneShown ? 0 : selected ? 4 : TicketStore.overview.awaiting.length + (ticketOverview.moreShown ? 1 : 0)
   // Wide: the stop on the selected ticket's conversation, where Up and Down scroll it.
   readonly property int conversationStop: paneFirstStop + 3
-  readonly property int refreshStop: cursor.count - 1
+  readonly property int refreshStop: footerShown ? paneFirstStop + paneStops : -1
   // Wide: the list's width while the pane shows (always, unless the inbox is
   // empty: then the empty state takes the whole width).
   readonly property int listWidth: Style.space(340)
@@ -101,7 +103,7 @@ PanelKeyCatcher {
     demanding: root.active && root.expandedIds.length > 0 && !root.applyingUpdates
   }
   FoamyCursor {
-    id: cursor
+    id: navCursor
     count: root.paneFirstStop + root.paneStops + (ZendeskAccount.signedIn ? 1 : 0)
   }
   // Minute ticks for "Updated 3 minutes ago" while the popup is open.
@@ -198,8 +200,10 @@ PanelKeyCatcher {
     if (!now)
       return
     // From the overview the cursor goes to the ticket's row.
-    if (onTicket || onOverview)
-      cursor.index = firstTicketStop + now.index * stopsPerTicket + part
+    if (onTicket || onOverview) {
+      let keptPart = part === 1 && !canToggleReadAt(now.index) ? 0 : part
+      cursor.index = firstTicketStop + now.index * stopsPerTicket + keptPart
+    }
     // Wide rows never change height: the row can be placed at once.
     if (wide || !before) {
       revealTicket(now.index)
@@ -329,6 +333,20 @@ PanelKeyCatcher {
   function ticketIndex() {
     return Math.floor((cursor.index - firstTicketStop) / stopsPerTicket)
   }
+  function canToggleReadAt(index) {
+    let row = ticketRows.itemAt(index) as TicketRow
+    return !!row && row.othersWrote
+  }
+  function activateEmpty() {
+    if (emptyState.settingsOffered)
+      editingSettings = true
+    else if (emptyState.kind === "waiting")
+      ZendeskAccount.cancelSignIn()
+    else if (emptyState.kind === "expired")
+      ZendeskAccount.signIn()
+    else if (!(emptyState.kind === "failed" && TicketStore.loading))
+      TicketStore.refresh()
+  }
   function activateCursor() {
     if (cursor.index === markAllStop) {
       markAllRead()
@@ -341,11 +359,15 @@ PanelKeyCatcher {
         editingSettings = true
       return
     }
+    if (emptyButtonShown && cursor.index === emptyStop) {
+      activateEmpty()
+      return
+    }
     if (cursor.index === refreshStop) {
       TicketStore.refresh()
       return
     }
-    var paneAt = cursor.index - paneFirstStop
+    let paneAt = cursor.index - paneFirstStop
     if (paneAt >= 0 && paneAt < paneStops) {
       // The conversation stop (3) only scrolls: Enter there does nothing.
       if (!selected && paneAt < TicketStore.overview.awaiting.length)
@@ -360,16 +382,17 @@ PanelKeyCatcher {
         toggleTicket(selected.ticket.id)
       return
     }
-    var index = ticketIndex()
+    let index = ticketIndex()
     if (index < 0 || index >= TicketStore.count)
       return
-    var id = TicketStore.tickets.get(index).id
-    var part = (cursor.index - firstTicketStop) % stopsPerTicket
+    let id = TicketStore.tickets.get(index).id
+    let part = (cursor.index - firstTicketStop) % stopsPerTicket
     if (part === 0)
       toggleTicket(id)
-    else if (part === 1)
-      toggleRead(id, index)
-    else
+    else if (part === 1) {
+      if (canToggleReadAt(index))
+        toggleRead(id, index)
+    } else
       TicketStore.openTicket(id)
   }
   function reveal() {
@@ -378,11 +401,20 @@ PanelKeyCatcher {
       ticketOverview.revealRow(cursor.index - paneFirstStop)
       return
     }
-    var ticket = ticketRows.itemAt(ticketIndex()) as TicketRow
+    if (emptyButtonShown && cursor.index === emptyStop) {
+      let button = openSettings.visible ? openSettings : emptyAction
+      let by = button.mapToItem(ticketList.contentItem, 0, 0).y
+      if (by < ticketList.contentY)
+        ticketList.contentY = Math.max(0, by - FoamyStyle.gap)
+      else if (by + button.height > ticketList.contentY + ticketList.height)
+        ticketList.contentY = Math.max(0, Math.min(ticketList.contentHeight - ticketList.height, by + button.height - ticketList.height + FoamyStyle.gap))
+      return
+    }
+    let ticket = ticketRows.itemAt(ticketIndex()) as TicketRow
     if (!ticket || cursor.index < firstTicketStop || cursor.index >= paneFirstStop)
       return
-    var item = (cursor.index - firstTicketStop) % stopsPerTicket === 0 ? ticket : ticket.openButton
-    var y = item.mapToItem(ticketList.contentItem, 0, 0).y
+    let item = (cursor.index - firstTicketStop) % stopsPerTicket === 0 ? ticket : ticket.openButton
+    let y = item.mapToItem(ticketList.contentItem, 0, 0).y
     // Tall expanded tickets keep their top in view; actions scroll to the actual button.
     if (y < ticketList.contentY)
       ticketList.contentY = Math.max(0, y)
@@ -390,7 +422,7 @@ PanelKeyCatcher {
       ticketList.contentY = Math.max(0, Math.min(ticketList.contentHeight - ticketList.height, y + Math.min(item.height, ticketList.height) - ticketList.height))
   }
   onMoveRequested: function (dx, dy) {
-    var direction = dy || dx
+    let direction = dy || dx
     // On the conversation, Up and Down scroll it; at its end the cursor moves on.
     if (selected && cursor.index === conversationStop && dy !== 0 && ticketPane.scrollBy(dy))
       return
@@ -402,6 +434,9 @@ PanelKeyCatcher {
       else
         cursor.move(direction)
     }
+    // Skip the hidden read-toggle slot on read Small rows where nobody else wrote.
+    if (!wide && cursor.index >= firstTicketStop && cursor.index < paneFirstStop && (cursor.index - firstTicketStop) % stopsPerTicket === 1 && !canToggleReadAt(ticketIndex()))
+      cursor.move(direction)
     reveal()
   }
   // A key that moves the cursor without move() (Enter on "Show less", on an
@@ -483,17 +518,17 @@ PanelKeyCatcher {
     // right. Without Mark all as read, ⋯ keeps the last slot and its menu;
     // not signed in there is no Snooze either, and the cog takes the slot.
     maxButtons: root.markAllShown ? 2 : 1
-    settingsHasCursor: cursor.at(root.settingsStop)
-    menuHasCursor: cursor.at(root.settingsStop)
-    cursorByKeys: cursor.byKeys
+    settingsHasCursor: navCursor.at(root.settingsStop)
+    menuHasCursor: navCursor.at(root.settingsStop)
+    cursorByKeys: navCursor.byKeys
     onSettingsClicked: root.editingSettings = true
     onSettingsHovered: function (hovered) {
       if (hovered)
-        cursor.hover(root.settingsStop)
+        navCursor.hover(root.settingsStop)
     }
     onMenuHovered: function (hovered) {
       if (hovered)
-        cursor.hover(root.settingsStop)
+        navCursor.hover(root.settingsStop)
     }
     menuItems: [
       FoamyMenuItem {
@@ -512,10 +547,10 @@ PanelKeyCatcher {
         iconName: "check-check"
         tooltipText: FoamyI18n.t("Mark all as read")
         actionEnabled: TicketStore.unreadCount > 0
-        hasCursor: cursor.at(root.markAllStop)
-        cursorByKeys: cursor.byKeys
+        hasCursor: navCursor.at(root.markAllStop)
+        cursorByKeys: navCursor.byKeys
         onHoveredChanged: if (hovered && actionEnabled)
-          cursor.hover(root.markAllStop)
+          navCursor.hover(root.markAllStop)
         onClicked: root.markAllRead()
       }
     ]
@@ -687,6 +722,7 @@ PanelKeyCatcher {
           Accessible.name: text
         }
         FoamyButton {
+          id: openSettings
           objectName: "openSettings"
           visible: emptyState.settingsOffered
           anchors.horizontalCenter: parent.horizontalCenter
@@ -694,23 +730,25 @@ PanelKeyCatcher {
           // After an error the settings are where to look, not a sure fix:
           // no call to action.
           kind: emptyState.kind === "error" ? "secondary" : "primary"
-          onClicked: root.editingSettings = true
+          hasCursor: navCursor.at(root.emptyStop)
+          cursorByKeys: navCursor.byKeys
+          onHoveredChanged: if (hovered)
+            navCursor.hover(root.emptyStop)
+          onClicked: root.activateEmpty()
         }
         FoamyButton {
+          id: emptyAction
           objectName: "emptyAction"
           visible: emptyState.action !== ""
           anchors.horizontalCenter: parent.horizontalCenter
           text: emptyState.action
           kind: emptyState.kind === "expired" ? "primary" : "secondary"
           busy: emptyState.kind === "failed" && TicketStore.loading
-          onClicked: {
-            if (emptyState.kind === "waiting")
-              ZendeskAccount.cancelSignIn()
-            else if (emptyState.kind === "expired")
-              ZendeskAccount.signIn()
-            else
-              TicketStore.refresh()
-          }
+          hasCursor: navCursor.at(root.emptyStop)
+          cursorByKeys: navCursor.byKeys
+          onHoveredChanged: if (hovered && active)
+            navCursor.hover(root.emptyStop)
+          onClicked: root.activateEmpty()
         }
       }
       Repeater {
@@ -732,10 +770,10 @@ PanelKeyCatcher {
           width: body.width - FoamyStyle.gapLarge * 2
           expanded: !root.wide && root.expandedIds.indexOf(model.id) >= 0
           selected: root.wide && root.expandedIds.indexOf(model.id) >= 0
-          cursorPart: cursor.index >= firstStop && cursor.index < firstStop + root.stopsPerTicket ? cursor.index - firstStop : -1
-          byKeys: cursor.byKeys
+          cursorPart: navCursor.index >= firstStop && navCursor.index < firstStop + root.stopsPerTicket ? navCursor.index - firstStop : -1
+          byKeys: navCursor.byKeys
           onHovered: function (part) {
-            cursor.hover(firstStop + part)
+            navCursor.hover(firstStop + part)
           }
           onToggleRequested: root.toggleTicket(model.id)
           onOpenRequested: TicketStore.openTicket(model.id)
@@ -782,10 +820,10 @@ PanelKeyCatcher {
       ticket: root.selected ? root.selected.ticket : null
       openedSince: root.openedSince
       now: root.fixedNow > 0 ? root.fixedNow : clock.date.getTime()
-      cursorPart: root.selected && cursor.index >= root.paneFirstStop && cursor.index < root.paneFirstStop + root.paneStops ? cursor.index - root.paneFirstStop : -1
-      byKeys: cursor.byKeys
+      cursorPart: root.selected && navCursor.index >= root.paneFirstStop && navCursor.index < root.paneFirstStop + root.paneStops ? navCursor.index - root.paneFirstStop : -1
+      byKeys: navCursor.byKeys
       onHovered: function (part) {
-        cursor.hover(root.paneFirstStop + part)
+        navCursor.hover(root.paneFirstStop + part)
       }
       onReadToggleRequested: root.toggleRead(root.selected.ticket.id, root.selected.index)
       // Hide ticket: back to the overview.
@@ -801,10 +839,10 @@ PanelKeyCatcher {
       summary: TicketStore.overview
       showWaiting: TicketStore.groupWaiting
       now: root.fixedNow > 0 ? root.fixedNow : clock.date.getTime()
-      cursorRow: !root.selected && cursor.index >= root.paneFirstStop && cursor.index < root.paneFirstStop + root.paneStops ? cursor.index - root.paneFirstStop : -1
-      byKeys: cursor.byKeys
+      cursorRow: !root.selected && navCursor.index >= root.paneFirstStop && navCursor.index < root.paneFirstStop + root.paneStops ? navCursor.index - root.paneFirstStop : -1
+      byKeys: navCursor.byKeys
       onHovered: function (row) {
-        cursor.hover(root.paneFirstStop + row)
+        navCursor.hover(root.paneFirstStop + row)
       }
       onSelectRequested: function (id) {
         root.toggleTicket(id)
@@ -826,11 +864,11 @@ PanelKeyCatcher {
     showRefresh: ZendeskAccount.signedIn
     refreshing: TicketStore.loading
     refreshEnabled: TicketStore.connected && !TicketStore.loading
-    refreshHasCursor: cursor.at(root.refreshStop)
-    cursorByKeys: cursor.byKeys
+    refreshHasCursor: navCursor.at(root.refreshStop)
+    cursorByKeys: navCursor.byKeys
     onRefreshHovered: function (hovered) {
       if (hovered)
-        cursor.hover(root.refreshStop)
+        navCursor.hover(root.refreshStop)
     }
     onRefreshClicked: TicketStore.refresh()
   }
@@ -1031,7 +1069,7 @@ PanelKeyCatcher {
         placeholderText: FoamyI18n.t("Unique identifier")
         value: root.pref("oauthClientId")
         validate: function (text) {
-          return /^$|^[A-Za-z0-9_.-]{1,128}$/.test(text) || FoamyI18n.t("Enter the OAuth client's unique identifier.")
+          return new RegExp(Schema.clientIdPattern).test(text) || FoamyI18n.t("Enter the OAuth client's unique identifier.")
         }
         onCommitted: function (value) {
           root.saveRequested("oauthClientId", value)
@@ -1096,7 +1134,7 @@ PanelKeyCatcher {
           Layout.alignment: Qt.AlignVCenter
           text: ZendeskAccount.signedIn ? FoamyI18n.t("Sign out") : ZendeskAccount.state === "waiting" ? FoamyI18n.t("Cancel") : FoamyI18n.t("Sign in")
           kind: ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" ? "secondary" : "primary"
-          busy: ZendeskAccount.state === "checking" || ZendeskAccount.logoutProcess.running
+          busy: ZendeskAccount.state === "checking" || ZendeskAccount.logoutInFlight || ZendeskAccount.logoutProcess.running
           // Typed but not yet saved counts: the click saves the fields first.
           actionEnabled: ZendeskAccount.state !== "unavailable" && (ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" || settingsView.connectionReady)
           onClicked: {

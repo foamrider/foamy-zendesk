@@ -7,6 +7,16 @@
 # Each run's arguments are appended to `log`, one line per run.
 d=$(dirname "$0")
 echo "$*" >>"$d/log"
+for arg in "$@"; do
+  [ "$arg" = "--" ] && break
+  case $arg in
+    --label=*) ;;
+    -*)
+      echo "Usage: secret-tool ..."
+      exit 0
+      ;;
+  esac
+done
 readable() { [ -f "$d/item" ] && [ ! -e "$d/locked" ]; }
 case $1 in
   lookup)

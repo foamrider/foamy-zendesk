@@ -130,6 +130,26 @@ fn sign_out_with_a_locked_keyring_keeps_the_sign_in_and_says_so() {
     assert_eq!(run("auth-logout")["state"], "signed_out");
     assert!(!bin.join("item").exists());
     assert_eq!(run("auth-status")["state"], "signed_out");
+    let state_mode = fs::metadata(dir.0.join("home/state/foamy-zendesk"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(
+        state_mode & 0o777,
+        0o700,
+        "auth-status creates state dir as 0700"
+    );
+
+    // Leading `-` in `--client-id` is rejected before reaching secret-tool.
+    let mut bad = Command::new(HELPER);
+    bad.args(["auth-status", "--address", "acme", "--client-id", "--help"]);
+    environment(
+        &mut bad,
+        &dir.0,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+    );
+    let bad_reply = last_reply(&bad.output().unwrap().stdout);
+    assert_eq!(bad_reply["code"], "INVALID_ARGUMENT", "{bad_reply}");
 }
 
 /// A Zendesk on loopback with one ticket (5, by Maria, assigned to Alex)

@@ -39,9 +39,10 @@ QtObject {
   // updated) or groups (it searches the first 20): the list says so.
   property bool ticketsTruncated: false
   property bool groupsTruncated: false
-  readonly property bool loading: fetchProcess.running
+  readonly property bool loading: fetchInFlight || fetchProcess.running
   property int failures: 0
   property bool helperMissing: false
+  property string timeoutCommand: "timeout"
 
   // Settings (pushed by the panels from the saved settings).
   property bool hideRead: false
@@ -80,8 +81,14 @@ QtObject {
   readonly property bool snoozed: overriding && !scheduleOverride.on
 
   // Snoozing is kept beside the read markers, never in shell.json: it is not a setting.
-  readonly property string stateHome: Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state"
+  // Ensure the parent directory exists as 0700 before FileView writes, so a
+  // snooze before the first fetch never creates foamy-zendesk with 0755.
+  readonly property string envStateHome: Quickshell.env("XDG_STATE_HOME") || ""
+  readonly property string stateHome: envStateHome.startsWith("/") ? envStateHome : Quickshell.env("HOME") + "/.local/state"
   property string overridePath: stateHome + "/foamy-zendesk/schedule-override.json"
+  property bool overrideSavePending: false
+  property bool overrideDirInFlight: false
+  property string overrideDirForPath: ""
   property FileView overrideFile: FileView {
     path: store.overridePath
     atomicWrites: true
@@ -93,7 +100,47 @@ QtObject {
   function toggleSnooze() {
     scheduleOverride = Schedule.toggled(new Date(), scheduleEnabled, week, scheduleOverride)
     clock.refresh()
+    saveOverride()
+  }
+  function saveOverride() {
+    let slash = overridePath.lastIndexOf("/")
+    let dir = slash > 0 ? overridePath.slice(0, slash) : ""
+    if (dir === "") {
+      snoozeSaveFailed = true
+      return
+    }
+    overrideSavePending = true
+    if (overrideDirInFlight || overrideDirProcess.running)
+      return
+    overrideDirInFlight = true
+    overrideDirForPath = overridePath
+    overrideDirProcess.command = ["timeout", "--kill-after=1s", "5s", "mkdir", "-p", "-m", "700", "--", dir]
+    overrideDirProcess.running = true
+  }
+  function finishOverrideDir(code) {
+    if (!overrideDirInFlight)
+      return
+    let target = overrideDirForPath
+    overrideDirInFlight = false
+    if (!overrideSavePending)
+      return
+    if (target !== overridePath) {
+      saveOverride()
+      return
+    }
+    overrideSavePending = false
+    if (code !== 0) {
+      snoozeSaveFailed = true
+      return
+    }
     overrideFile.setText(Schedule.serializeOverride(scheduleOverride))
+  }
+  property Process overrideDirProcess: Process {
+    onExited: function (code) {
+      store.finishOverrideDir(code)
+    }
+    onRunningChanged: if (!running && store.overrideDirInFlight)
+      store.finishOverrideDir(-1)
   }
 
   // Preview and tests: sample tickets, no helper, no file.
@@ -425,11 +472,11 @@ QtObject {
     }
     var summary, body, click, actions
     if (list.length === 1) {
-      var ticket = list[0]
-      var latest = ticket.history.find(function (item) {
+      let ticket = list[0]
+      let latest = ticket.history.find(function (item) {
         return !item.mine
       })
-      summary = ticket.subject || FoamyI18n.t("(no subject)")
+      summary = Model.notificationSummary(ticket.subject, 120) || FoamyI18n.t("(no subject)")
       body = Model.notificationText(latest.sender + ": " + latest.body, 280)
       click = ipc.concat(["show", from(ticket.id)])
       actions = [
@@ -443,10 +490,10 @@ QtObject {
         }
       ]
     } else {
-      var shown = list.slice(0, 4)
+      let shown = list.slice(0, 4)
       summary = FoamyI18n.tn("%1 updated Zendesk tickets", list.length)
       body = shown.map(function (item) {
-        return Model.notificationText(item.subject || FoamyI18n.t("(no subject)"), 80)
+        return Model.notificationText(item.subject, 80) || Model.notificationText(FoamyI18n.t("(no subject)"), 80)
       }).concat(list.length > shown.length ? [FoamyI18n.tn("and %1 more", list.length - shown.length)] : []).join("\n")
       click = ipc.concat(["open"])
       actions = [
@@ -462,6 +509,9 @@ QtObject {
 
   // ---- fetching -------------------------------------------------------------
   property bool refreshAgain: false
+  property bool fetchInFlight: false
+  property string fetchInput: ""
+  property int fetchGeneration: 0
   // Bumped by restart(): a fetch started before it answers for an inbox that
   // is gone (see Model.fetchOutcome).
   property int generation: 0
@@ -472,15 +522,16 @@ QtObject {
   function refresh() {
     if (!connected)
       return
-    if (fetchProcess.running) {
+    if (fetchInFlight || fetchProcess.running) {
       refreshAgain = true
       return
     }
-    fetchProcess.input = JSON.stringify({
+    fetchInput = JSON.stringify({
       known: Model.known(state)
     }) + "\n"
-    fetchProcess.command = ["timeout", "--kill-after=2s", "150s"].concat(helperCommand(["fetch", "--address", ZendeskAccount.address, "--client-id", ZendeskAccount.clientId]))
-    fetchProcess.generation = generation
+    fetchGeneration = generation
+    fetchInFlight = true
+    fetchProcess.command = [timeoutCommand, "--kill-after=2s", "150s"].concat(helperCommand(["fetch", "--address", ZendeskAccount.address, "--client-id", ZendeskAccount.clientId]))
     fetchProcess.stdinEnabled = true
     fetchProcess.running = true
   }
@@ -532,11 +583,22 @@ QtObject {
     }
   }
 
+  function finishFetch(code, text) {
+    if (!fetchInFlight)
+      return
+    let started = fetchGeneration
+    fetchInFlight = false
+    fetched(text, code, started)
+    if (refreshAgain) {
+      refreshAgain = false
+      Qt.callLater(refresh)
+    }
+  }
+
   property Process fetchProcess: Process {
-    property string input: ""
-    property int generation: 0
+    readonly property string input: store.fetchInput
     onStarted: {
-      write(input)
+      write(store.fetchInput)
       stdinEnabled = false
     }
     stdout: StdioCollector {
@@ -544,12 +606,10 @@ QtObject {
       waitForEnd: true
     }
     onExited: function (code) {
-      store.fetched(fetchOutput.text, code, fetchProcess.generation)
-      if (store.refreshAgain) {
-        store.refreshAgain = false
-        Qt.callLater(store.refresh)
-      }
+      store.finishFetch(code, fetchOutput.text)
     }
+    onRunningChanged: if (!running && store.fetchInFlight)
+      store.finishFetch(-1, "")
   }
 
   // Every `refreshSeconds` while signed in and within the schedule; failures
@@ -569,15 +629,28 @@ QtObject {
   // next fetch (same path) doesn't load it again and wipe them.
   property bool readUnusable: false
   property var waitingSnapshot: null
+  property var readSaveGenerations: []
   function readLoaded(text) {
     state.read = Model.parseReadState(text)
     readReady = true
     if (waitingSnapshot) {
-      var list = waitingSnapshot
+      let list = waitingSnapshot
       waitingSnapshot = null
       receive(list)
     } else
       sync()
+  }
+  function writeReadState(forGeneration) {
+    readSaveGenerations = readSaveGenerations.concat([forGeneration])
+    readFile.setText(Model.serializeReadState(state))
+  }
+  function finishReadSave(ok) {
+    if (readSaveGenerations.length === 0)
+      return
+    let savedGeneration = readSaveGenerations[0]
+    readSaveGenerations = readSaveGenerations.slice(1)
+    if (savedGeneration === generation)
+      readSaveFailed = !ok
   }
   function saveRead() {
     if (!fixtures && readReady && readPath !== "" && !readUnusable)
@@ -585,15 +658,15 @@ QtObject {
   }
   property Timer saveTimer: Timer {
     interval: 300
-    onTriggered: readFile.setText(Model.serializeReadState(store.state))
+    onTriggered: store.writeReadState(store.generation)
   }
   property FileView readFile: FileView {
     path: store.readPath
     atomicWrites: true
     printErrors: false
     onLoaded: store.readLoaded(text())
-    onSaved: store.readSaveFailed = false
-    onSaveFailed: store.readSaveFailed = true
+    onSaved: store.finishReadSave(true)
+    onSaveFailed: store.finishReadSave(false)
     onLoadFailed: function (failure) {
       // No file yet: nothing read. Anything else: start empty, and don't
       // overwrite a file we couldn't read.
@@ -607,11 +680,12 @@ QtObject {
   // A fetch still running is stopped, and its exit (whatever it brings) ignored.
   function restart() {
     resetting()
+    let previousGeneration = generation
+    generation++
     if (saveTimer.running) {
       saveTimer.stop()
-      readFile.setText(Model.serializeReadState(state))
+      writeReadState(previousGeneration)
     }
-    generation++
     fetchProcess.running = false
     state = Model.empty()
     overviewExpanded = false

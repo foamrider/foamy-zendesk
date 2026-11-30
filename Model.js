@@ -1,3 +1,6 @@
+.pragma library
+.import "kit/FoamyText.js" as FoamyText
+
 // The inbox: the latest snapshot from Zendesk plus read markers kept on this
 // computer (Zendesk has no per-agent read state). A ticket is unread while it
 // has comments from someone else newer than its marker.
@@ -325,12 +328,16 @@ function parseAction(payload, host, withRevision) {
   return out;
 }
 
-// Notification bodies are markup: plain text is escaped, folded to one line
-// and cut short. (The shell's JavaScript has no trimEnd.)
+// Notification summaries are plain text on one capped line; notification
+// bodies are markup (escaped, folded to one line and cut with FoamyText.cap,
+// which never splits surrogate pairs or grapheme clusters).
+function notificationSummary(value, limit) {
+  var folded = String(value === undefined || value === null ? "" : value).replace(/\s+/g, " ").trim();
+  return FoamyText.cap(folded, 1, limit || 120).replace(/ …$/, "…");
+}
+
 function notificationText(value, limit) {
-  var text = String(value || "").replace(/\s+/g, " ").trim();
-  if (text.length > limit) text = text.slice(0, limit - 1).replace(/ $/, "") + "…";
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return notificationSummary(value, limit).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 // A date that starts a line ("fredag 6. november"): its first letter capital.
@@ -460,5 +467,5 @@ if (typeof module !== "undefined") module.exports = {
   empty, ticketFrom, applySnapshot, known, unread, unseen, isRead, waiting, section, visible, overview, snippet, capitalized, daysAgo,
   markRead, markUnread,
   markReadUpTo, markAllRead, restore, parseReadState, serializeReadState, host, ticketUrl, newestFromOthers, notices,
-  arrivals, parseAction, notificationText, fetchOutcome
+  arrivals, parseAction, notificationSummary, notificationText, fetchOutcome
 };

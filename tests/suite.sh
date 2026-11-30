@@ -31,5 +31,6 @@ else
   [ -d "$kit" ] || kit=$HOME/GitHub/Personal/foamy-kit
   run python3 "$kit/preview/i18n_runtime.py" .
   run python3 tests/runtime.py
+  run python3 tests/lifecycle.py
 fi
 exit $status

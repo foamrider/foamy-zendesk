@@ -622,9 +622,9 @@ Item {
                 duration: FoamyMotion.hover
               }
             }
-            hasCursor: ticketRow.cursorPart === 1
+            hasCursor: ticketRow.othersWrote && ticketRow.cursorPart === 1
             cursorByKeys: ticketRow.byKeys
-            onHoveredChanged: if (hovered)
+            onHoveredChanged: if (hovered && ticketRow.othersWrote)
               ticketRow.hovered(1)
             onClicked: ticketRow.readToggleRequested()
           }
