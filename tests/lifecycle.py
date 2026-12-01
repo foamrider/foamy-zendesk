@@ -187,9 +187,31 @@ ShellRoot {
         account.signIn()
         wait.waitFor(function() { return !account.busy }, 3000, function(refused) {
           check(refused && account.state === prior && account.error === "denied", "refused login preserves " + prior)
+          if (prior === "expired") {
+            var view = panel.popup.bodyItem
+            check(find(view, "emptyDetail").text === "denied" && view.settingsPage.accountDetail === "denied",
+                  "expired inbox and settings show the login refusal")
+          }
           done()
         })
       })
+    })
+  }
+
+  function checkFreshConnection(done) {
+    var account = Plugin.ZendeskAccount
+    var calls = []
+    account.helperCommand = function(args) {
+      calls.push(args[0])
+      return ["echo", JSON.stringify(args[0] === "auth-status" ? {ok: true, state: "signed_out"} :
+          {ok: false, code: "PORT_IN_USE", error: "port in use"})]
+    }
+    account.configure({address: "fresh", clientId: "fresh-client", port: 47300})
+    account.signIn()
+    wait.waitFor(function() { return !account.busy }, 3000, function(settled) {
+      check(settled && account.configured && account.state === "signed_out" && account.error === "port in use"
+            && calls.join(",") === "auth-status,auth-login", "save and sign in checks the new connection before login: " + JSON.stringify(calls))
+      done()
     })
   }
 
@@ -278,7 +300,7 @@ ShellRoot {
             "KEYRING_LOCKED with user === null keeps signed_in (got " + account.state + ")")
       wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
         check(settled, "initial account check settled")
-        checkCancelledLogin("error", function() { checkCancelledLogin("expired", shell.nextStep) })
+        checkCancelledLogin("error", function() { checkCancelledLogin("expired", function() { checkFreshConnection(shell.nextStep) }) })
       })
       break
 

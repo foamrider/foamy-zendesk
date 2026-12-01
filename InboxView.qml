@@ -628,7 +628,7 @@ PanelKeyCatcher {
           case "waiting":
             return FoamyI18n.t("Finish signing in in your browser.")
           case "expired":
-            return FoamyI18n.t("Sign in again to keep checking for updates.")
+            return ZendeskAccount.error || FoamyI18n.t("Sign in again to keep checking for updates.")
           case "error":
             return ZendeskAccount.error
           case "unavailable":
@@ -1426,7 +1426,7 @@ PanelKeyCatcher {
           }).join(" · ")
         }
       case "expired":
-        return FoamyI18n.t("Sign in again to keep checking for updates.")
+        return ZendeskAccount.error || FoamyI18n.t("Sign in again to keep checking for updates.")
       default:
         return ZendeskAccount.error
       }

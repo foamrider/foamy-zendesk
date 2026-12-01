@@ -122,6 +122,9 @@ QtObject {
   function signIn() {
     if (!configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
       return
+    // Saving connection settings and clicking Sign in can share a single event.
+    if (state === "not_configured")
+      check()
     beforeLoginState = state
     beforeLoginError = error
     error = ""
@@ -223,6 +226,12 @@ QtObject {
     if (signInPending) {
       signInPending = false
       if (configured && state !== "unavailable") {
+        if (beforeLoginState === "not_configured") {
+          // The previous account's process settled before this account could be checked.
+          state = "not_configured"
+          signIn()
+          return
+        }
         startLogin()
         return
       }
