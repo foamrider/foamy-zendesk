@@ -7,10 +7,14 @@
 //! runs the same way against a loopback Zendesk: `known` on stdin and the
 //! private read-state path.
 
+#[path = "support/dir.rs"]
+mod fixture;
+
+use fixture::Dir;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -25,19 +29,16 @@ const HELPER: &str = env!("CARGO_BIN_EXE_foamy-zendesk-helper");
 /// the kernel's 107.
 const MAX_SOCKET_DIR: usize = 99 - "/dbus-0123456789".len();
 
-/// A private temporary directory, removed when dropped.
-struct Dir(PathBuf);
-
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let path = std::env::temp_dir().join(format!("fzk-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&path);
-        for sub in ["", "home", "run", "bin", "services"] {
-            fs::create_dir_all(path.join(sub)).unwrap();
+        let dir = Dir::reserve(tag, None);
+        for sub in ["home", "run", "bin", "services"] {
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.0.join(sub))
+                .unwrap();
         }
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(path.join("run"), fs::Permissions::from_mode(0o700)).unwrap();
-        Dir(path)
+        dir
     }
 
     /// A private directory for a bus's and a keyring's sockets: in the
@@ -45,22 +46,22 @@ impl Dir {
     /// the bus's socket name (dbus-daemon then stops with "Socket name too
     /// long" and the session runs nothing).
     fn sockets(tag: &str) -> Dir {
-        let name = format!("fzk-{tag}-{}", std::process::id());
-        let mut path = std::env::temp_dir().join(&name);
-        if path.as_os_str().len() > MAX_SOCKET_DIR {
-            path = Path::new("/tmp").join(name);
-        }
-        let _ = fs::remove_dir_all(&path);
-        fs::create_dir_all(&path).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        Dir(path)
+        Dir::reserve(tag, Some(MAX_SOCKET_DIR))
     }
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
+#[test]
+fn keyring_fixture_preserves_existing_marker() {
+    fixture::check_fixture_collision(|| Dir::new("collision"));
+}
+
+#[test]
+fn socket_fixture_preserves_existing_marker() {
+    fixture::check_fixture_collision(|| {
+        let dir = Dir::sockets("socket-collision");
+        assert!(dir.0.as_os_str().len() <= MAX_SOCKET_DIR);
+        dir
+    });
 }
 
 /// A loopback URL nothing listens on: revoking fails at once, as offline.
