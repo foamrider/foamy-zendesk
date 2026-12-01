@@ -198,20 +198,26 @@ ShellRoot {
     })
   }
 
-  function checkFreshConnection(done) {
+  function checkFreshConnection(done, existing) {
     var account = Plugin.ZendeskAccount
     var calls = []
     account.helperCommand = function(args) {
       calls.push(args[0])
-      return ["echo", JSON.stringify(args[0] === "auth-status" ? {ok: true, state: "signed_out"} :
-          {ok: false, code: "PORT_IN_USE", error: "port in use"})]
+      var status = existing ? {ok: true, state: "signed_in", verified: true, user: {name: "Saved"}} : {ok: true, state: "signed_out"}
+      return ["echo", JSON.stringify(args[0] === "auth-status" ? status : {ok: false, code: "PORT_IN_USE", error: "port in use"})]
     }
-    account.configure({address: "fresh", clientId: "fresh-client", port: 47300})
+    account.configure({address: existing ? "existing" : "fresh", clientId: "fresh-client", port: 47300})
     account.signIn()
     wait.waitFor(function() { return !account.busy }, 3000, function(settled) {
+      if (existing) {
+        check(settled && calls.join(",") === "auth-status" && account.signedIn && account.verified
+              && account.user.name === "Saved" && account.error === "", "saved sign-in settles without a second login")
+        done()
+        return
+      }
       check(settled && account.configured && account.state === "signed_out" && account.error === "port in use"
             && calls.join(",") === "auth-status,auth-login", "save and sign in checks the new connection before login: " + JSON.stringify(calls))
-      done()
+      checkFreshConnection(done, true)
     })
   }
 

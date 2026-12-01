@@ -256,7 +256,8 @@ QtObject {
     } else if (statusSignOuts === signOuts) {
       if (signInPending)
         state = beforeLoginState
-      apply(text, code)
+      if (apply(text, code) && signedIn)
+        signInPending = false
       if (signInPending) {
         // Cancellation restores the result of the check that login waited for.
         beforeLoginState = state
