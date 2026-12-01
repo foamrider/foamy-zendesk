@@ -168,6 +168,31 @@ ShellRoot {
     panel.moduleName = "foamy.zendesk"
     Qt.callLater(nextStep)
   }
+  function checkCancelledLogin(prior, done) {
+    var account = Plugin.ZendeskAccount
+    account.user = {name: "previous user"}
+    account.verified = true
+    account.state = "signed_in"
+    account.apply(JSON.stringify(prior === "error" ? {ok: false, code: "HTTP", error: "offline"} : {ok: true, state: "expired"}), 1)
+    var previousError = account.error
+    account.helperCommand = function() { return ["sh", "-c", "trap 'exit 143' TERM; sleep 10 & wait"] }
+    account.signIn()
+    wait.waitFor(function() { return account.loginProcess.running }, 3000, function(started) {
+      check(started, "login from " + prior + " started")
+      account.cancelSignIn()
+      wait.waitFor(function() { return !account.busy }, 3000, function(settled) {
+        check(settled && account.state === prior && account.error === previousError
+              && account.user === null && !account.verified, "cancelled login restores " + prior + " without stale identity: " + JSON.stringify([settled, account.state, account.error, previousError, account.user, account.verified, account.beforeLoginState]))
+        account.helperCommand = function() { return ["echo", JSON.stringify({ok: false, code: "ACCESS_DENIED", error: "denied"})] }
+        account.signIn()
+        wait.waitFor(function() { return !account.busy }, 3000, function(refused) {
+          check(refused && account.state === prior && account.error === "denied", "refused login preserves " + prior)
+          done()
+        })
+      })
+    })
+  }
+
   function nextStep() {
     var store = Plugin.TicketStore
     var account = Plugin.ZendeskAccount
@@ -251,7 +276,10 @@ ShellRoot {
       account.apply(JSON.stringify({ ok: false, code: "KEYRING_LOCKED", error: "The keyring that holds the Zendesk sign-in is locked. Unlock it and try again." }), 1)
       check(account.state === "signed_in" && account.signedIn,
             "KEYRING_LOCKED with user === null keeps signed_in (got " + account.state + ")")
-      Qt.callLater(nextStep)
+      wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
+        check(settled, "initial account check settled")
+        checkCancelledLogin("error", function() { checkCancelledLogin("expired", shell.nextStep) })
+      })
       break
 
     case 2:
