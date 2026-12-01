@@ -759,13 +759,7 @@ mod tests {
     /// its own, so tests running in parallel don't wait for each other
     /// (tests that race helpers share one, see `locked`).
     fn account<'a>(base: &str, vault: &'a Memory) -> Helper<'a> {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let locks = std::env::temp_dir().join(format!(
-            "foamy-zendesk-test-{}-account-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&locks).unwrap();
+        let locks = lock_dir("account");
         Helper {
             account: Account {
                 client_id: "foamy".into(),
@@ -1015,8 +1009,7 @@ mod tests {
 
     #[test]
     fn a_second_login_is_busy_while_one_waits() {
-        let dir = std::env::temp_dir().join(format!("foamy-zendesk-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = lock_dir("busy-login");
         let held = FileLock::try_exclusive(&dir.join("login.lock")).unwrap();
         assert!(held.is_some());
         let vault = Memory::default();
@@ -1663,11 +1656,21 @@ mod tests {
 
     /// A fresh lock directory for one test (like `$XDG_RUNTIME_DIR/foamy-zendesk`).
     fn lock_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("foamy-zendesk-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        use std::os::unix::fs::DirBuilderExt;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..100 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "foamy-zendesk-test-{}-{name}-{n}",
+                std::process::id()
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("failed to create private fixture: {error}"),
+            }
+        }
+        panic!("could not reserve a unique fixture directory");
     }
 
     /// Another helper process: its own account, the same keyring and locks.
@@ -2166,12 +2169,7 @@ mod tests {
             ),
             _ => (404, json!({})),
         }));
-        let dir = Dir(std::env::temp_dir().join(format!(
-            "foamy-zendesk-test-{}-huge-user",
-            std::process::id()
-        )));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
+        let dir = Dir(lock_dir("huge-user"));
         let script = dir.0.join("secret-tool");
         std::fs::write(&script, include_str!("../tests/fake-secret-tool.sh")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
