@@ -274,7 +274,8 @@ ShellRoot {
           check(handedOff && account.state === "waiting",
                 "after statusProcess exits, loginProcess starts and state stays waiting (state=" + account.state + ", loginRunning=" + account.loginProcess.running + ")")
           account.cancelSignIn()
-          wait.waitFor(function() { return !account.busy }, 5000, function() {
+          wait.waitFor(function() { return !account.busy }, 5000, function(done) {
+            check(done && account.state === "signed_out" && account.error === "", "explicit login cancellation is quiet")
             shell.nextStep()
           })
         })
@@ -309,6 +310,49 @@ ShellRoot {
       break
 
     case 4:
+      account.state = "signed_in"
+      account.user = { name: "Prior user" }
+      account.verified = true
+      account.helperCommand = function() {
+        return ["echo", JSON.stringify({ ok: false, code: "KEYRING_LOCKED", error: "locked" })]
+      }
+      account.configure({address: "nextco", clientId: "foamy", port: 47823})
+      check(!account.signedIn && !account.verified && account.user === null, "new account inherits old authentication")
+      wait.waitFor(function() { return !account.busy && account.error === "locked" }, 3000, function(done) {
+        check(done && account.state === "error" && !account.verified, "locked new account enables inbox")
+        shell.nextStep()
+      })
+      break
+
+    case 5:
+      account.state = "signed_in"
+      account.user = null
+      var logins = 0
+      account.helperCommand = function(args) {
+        if (args[0] === "auth-login")
+          logins++
+        return ["echo", JSON.stringify({ ok: false, code: "KEYRING_LOCKED", error: "locked" })]
+      }
+      account.signOut()
+      account.signIn()
+      wait.waitFor(function() { return !account.busy }, 3000, function(done) {
+        check(done && account.signedIn && account.error === "locked" && logins === 0,
+              "failed logout of account without cached user started login or lost sign-in")
+        shell.nextStep()
+      })
+      break
+
+    case 6:
+      account.state = "signed_out"
+      account.helperCommand = function() { return ["sh", "-c", "exit 124"] }
+      account.signIn()
+      wait.waitFor(function() { return !account.busy }, 3000, function(done) {
+        check(done && account.error === "Zendesk didn't answer in time.", "login timeout appeared as cancellation")
+        shell.nextStep()
+      })
+      break
+
+    case 7:
       // 3a. Failed-start completion handlers on loginProcess, statusProcess, logoutProcess, fetchProcess.
       if (!("timeoutCommand" in account) || !("timeoutCommand" in store)) {
         check(false, "timeoutCommand seam missing for failed-start verification")
@@ -352,7 +396,7 @@ ShellRoot {
       })
       break
 
-    case 5:
+    case 8:
       // 8. Async readFile save failure from previous account cannot set readSaveFailed after restart().
       store.helperCommand = function(args) {
         var addr = args[args.indexOf("--address") + 1]

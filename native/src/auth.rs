@@ -198,6 +198,9 @@ impl Account<'_> {
         match reply.status {
             200 => {
                 let user = &reply.body["user"];
+                if user["id"].as_u64().filter(|id| *id > 0).is_none() {
+                    return Err(Failure::coded("HTTP", "Zendesk sent no user."));
+                }
                 Ok(json!({
                     "name": crate::text::short(&text(user, "name").unwrap_or_default(), MAX_USER_TEXT),
                     "email": crate::text::short(&text(user, "email").unwrap_or_default(), MAX_USER_TEXT),
@@ -806,7 +809,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (404, json!({})),
         }));
@@ -876,7 +879,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (204, Value::Null),
         }));
@@ -942,6 +945,8 @@ mod tests {
                 "Bearer A2",
                 "A1",
             ),
+            ("missing user", 200, false, "HTTP", "Bearer A2", "A1"),
+            ("invalid id", 200, false, "HTTP", "Bearer A2", "A1"),
             ("user check fails", 503, false, "HTTP", "Bearer A2", "A1"),
         ] {
             let (base, seen) = fake(Box::new(move |method, path, _| match (method, path) {
@@ -951,7 +956,11 @@ mod tests {
                 ),
                 ("GET", "/api/v2/users/me.json") => (
                     me_status,
-                    json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                    match case {
+                        "missing user" => json!({}),
+                        "invalid id" => json!({"user": {"id": -1, "name": "Alex"}}),
+                        _ => json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
+                    },
                 ),
                 _ => (204, Value::Null),
             }));
@@ -1042,7 +1051,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (400, json!({"error": "invalid_grant"})),
         }));
@@ -1745,7 +1754,7 @@ mod tests {
                 held.pause();
                 (
                     200,
-                    json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                    json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
                 )
             }
             _ => (204, Value::Null),
@@ -2064,7 +2073,7 @@ mod tests {
         let (base, seen) = fake(Box::new(|method, path, _| match (method, path) {
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (200, json!({"access_token": "A2", "refresh_token": "R2"})),
         }));
@@ -2153,7 +2162,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": huge_name, "email": huge_email}}),
+                json!({"user": {"id": 7, "name": huge_name, "email": huge_email}}),
             ),
             _ => (404, json!({})),
         }));

@@ -34,10 +34,12 @@ QtObject {
   property int statusSignOuts: 0
   property int statusConfiguration: 0
   property bool loginInFlight: false
+  property bool loginCancelled: false
   property string loginLastLine: ""
   property int loginConfiguration: 0
   property int loginSignOuts: 0
   property bool logoutInFlight: false
+  property bool logoutWasSignedIn: false
   property int logoutConfiguration: 0
   // Sign-in asked for while statusProcess or logoutProcess is still running.
   property bool signInPending: false
@@ -62,10 +64,12 @@ QtObject {
     signInPending = false
     if (loginProcess.running)
       loginProcess.running = false
+    state = "not_configured"
+    verified = false
+    user = null
     address = next.address
     clientId = next.clientId
     port = next.port
-    user = null
     error = ""
     Qt.callLater(check)
   }
@@ -101,6 +105,7 @@ QtObject {
     start(statusProcess, "auth-status", [], "120s")
   }
   function startLogin() {
+    loginCancelled = false
     loginLastLine = ""
     loginConfiguration = configurations
     loginSignOuts = signOuts
@@ -126,12 +131,13 @@ QtObject {
   }
   function cancelSignIn() {
     signInPending = false
-    if (loginProcess.running) {
+    if (loginInFlight) {
+      loginCancelled = true
       loginProcess.running = false
       return
     }
-    if (!loginInFlight && state === "waiting")
-      state = user ? "signed_in" : (statusInFlight || statusProcess.running ? "checking" : "signed_out")
+    if (state === "waiting")
+      state = (logoutInFlight && logoutConfiguration === configurations && logoutWasSignedIn) || user ? "signed_in" : (statusInFlight || statusProcess.running ? "checking" : "signed_out")
   }
   function signOut() {
     if (!configured || logoutInFlight || logoutProcess.running)
@@ -140,6 +146,7 @@ QtObject {
     if (loginProcess.running)
       loginProcess.running = false
     signOuts++
+    logoutWasSignedIn = signedIn
     logoutConfiguration = configurations
     logoutInFlight = true
     // Up to 30 seconds for a token refresh in flight to finish first.
@@ -153,28 +160,28 @@ QtObject {
     return FoamyI18n.t(parts[0], parts.slice(1))
   }
 
-  // One JSON reply from the helper.
-  function apply(text, code) {
+  // Apply one helper reply. A queued sign-in needs a successful sign-out.
+  function apply(text, code, keepSignedIn) {
     if (FoamyNative.unavailable(code)) {
       state = "unavailable"
       error = FoamyI18n.t(FoamyNative.UNAVAILABLE_TEXT)
-      return
+      return false
     }
     let reply = null
     try {
       reply = JSON.parse(text.trim().split("\n").pop())
     } catch (e) {}
     if (!reply) {
-      state = signedIn ? state : "error"
+      state = signedIn || keepSignedIn ? "signed_in" : "error"
       error = code === 124 ? FoamyI18n.t("Zendesk didn't answer in time.") : FoamyI18n.t("The Zendesk helper failed.")
-      return
+      return false
     }
-    if (reply.ok) {
+    if (reply.ok === true) {
       state = reply.state
       user = reply.user || null
       verified = reply.verified === true
       error = reply.error ? helperText(reply.error) : ""
-      return
+      return true
     }
     error = reply.error ? helperText(reply.error) : FoamyI18n.t("The Zendesk helper failed.")
     // A failed sign-in, or a sign-out that didn't finish (BUSY, LOCK_UNAVAILABLE:
@@ -183,12 +190,15 @@ QtObject {
     // (KEYRING_LOCKED) still holds the sign-in, so it is never shown as signed
     // out: signed in stays signed in (also before the user's name was fetched),
     // and a first check is an error that says why. Anything else is an error state.
-    if (reply.code === "ACCESS_DENIED" || reply.code === "TIMEOUT" || reply.code === "PORT_IN_USE" || reply.code === "BUSY" || reply.code === "LOCK_UNAVAILABLE")
+    if (keepSignedIn)
+      state = "signed_in"
+    else if (reply.code === "ACCESS_DENIED" || reply.code === "TIMEOUT" || reply.code === "PORT_IN_USE" || reply.code === "BUSY" || reply.code === "LOCK_UNAVAILABLE")
       state = signedIn || user ? "signed_in" : "signed_out"
     else if (reply.code === "KEYRING_LOCKED" && (signedIn || user))
       state = "signed_in"
     else
       state = "error"
+    return false
   }
 
   function advanceAccount() {
@@ -235,9 +245,8 @@ QtObject {
       if (!signInPending)
         checkAgain = true
     } else if (loginSignOuts === signOuts) {
-      // Cancelled (stopped by us) or killed after starting: back to where it was.
-      // A process that failed to start (code < 0) settles as a helper error.
-      if (last === "" && code > 0 && !FoamyNative.unavailable(code))
+      // A final reply still owns the result if it raced with cancellation.
+      if (last === "" && loginCancelled)
         state = user ? "signed_in" : "signed_out"
       else
         apply(last, code)
@@ -253,23 +262,12 @@ QtObject {
     if (logoutConfiguration !== configurations) {
       if (!signInPending)
         checkAgain = true
-    } else if (FoamyNative.unavailable(code)) {
-      signInPending = false
-      apply("", code)
-    } else if (signInPending) {
-      let reply = null
-      try {
-        reply = JSON.parse(text.trim().split("\n").pop())
-      } catch (e) {}
-      if (reply && reply.ok) {
-        user = reply.user || null
-        verified = reply.verified === true
-      } else if (user) {
-        signInPending = false
-        apply(text, code)
-      }
     } else {
-      apply(text, code)
+      // A queued login can start only after the old credential is gone.
+      if (!apply(text, code, logoutWasSignedIn))
+        signInPending = false
+      else if (signInPending)
+        state = "waiting"
     }
     advanceAccount()
   }
