@@ -12,6 +12,7 @@ QtObject {
 
   readonly property string pluginDir: FoamyNative.localPath(Qt.resolvedUrl("."))
   readonly property string helper: "foamy-zendesk-helper"
+  property string timeoutCommand: "timeout"
 
   // Pushed by the panels from the saved settings.
   property string address: ""
@@ -26,14 +27,25 @@ QtObject {
   // false while Zendesk can't be reached: the user shown is the saved one.
   property bool verified: false
   property string error: ""
-  // Quickshell drops a finished Process (running turns false) and ends its
-  // output stream before it emits exited, so the check's reply is still to
-  // be applied for a moment after the process is gone. Until onExited has
-  // applied it, the check is busy: another check waits for it (checkAgain)
-  // instead of starting a second process. Set from the stream's end, which
-  // a process that never started has none of, so it can't stick.
-  property bool statusReplyPending: false
-  readonly property bool busy: statusProcess.running || statusReplyPending || loginProcess.running || logoutProcess.running
+  // Each helper run stays in flight from launch until its single settlement
+  // (onExited, or onRunningChanged when the process fails to start without
+  // exited), including the moment between running -> false and onExited.
+  property bool statusInFlight: false
+  property int statusSignOuts: 0
+  property int statusConfiguration: 0
+  property bool loginInFlight: false
+  property bool loginCancelled: false
+  property string beforeLoginState: "signed_out"
+  property string beforeLoginError: ""
+  property string loginLastLine: ""
+  property int loginConfiguration: 0
+  property int loginSignOuts: 0
+  property bool logoutInFlight: false
+  property bool logoutWasSignedIn: false
+  property int logoutConfiguration: 0
+  // Sign-in asked for while statusProcess or logoutProcess is still running.
+  property bool signInPending: false
+  readonly property bool busy: statusProcess.running || statusInFlight || loginProcess.running || loginInFlight || logoutProcess.running || logoutInFlight || signInPending
   readonly property bool signedIn: state === "signed_in"
   property bool checkAgain: false
   // Bumped by sign-out: a check that started before it answers for a sign-in
@@ -51,12 +63,15 @@ QtObject {
     if (next.address === address && next.clientId === clientId && next.port === port)
       return
     configurations++
+    signInPending = false
     if (loginProcess.running)
       loginProcess.running = false
+    state = "not_configured"
+    verified = false
+    user = null
     address = next.address
     clientId = next.clientId
     port = next.port
-    user = null
     error = ""
     Qt.callLater(check)
   }
@@ -65,48 +80,84 @@ QtObject {
     return [command, "--address", address, "--client-id", clientId].concat(extra || [])
   }
   function start(process, command, extra, limit) {
-    process.command = ["timeout", "--kill-after=2s", limit].concat(helperCommand(args(command, extra)))
-    process.configuration = configurations
+    process.command = [timeoutCommand, "--kill-after=2s", limit].concat(helperCommand(args(command, extra)))
     process.running = true
   }
 
   function check() {
     if (!configured) {
+      signInPending = false
       state = "not_configured"
       user = null
       error = ""
       return
     }
-    if (state === "unavailable" || loginProcess.running || logoutProcess.running)
+    if (state === "unavailable" || loginInFlight || loginProcess.running || signInPending || logoutInFlight || logoutProcess.running)
       return
-    if (statusProcess.running || statusReplyPending) {
+    if (statusInFlight || statusProcess.running) {
       checkAgain = true
       return
     }
     if (!signedIn)
       state = "checking"
-    statusProcess.signOuts = signOuts
+    statusSignOuts = signOuts
+    statusConfiguration = configurations
+    statusInFlight = true
     // Up to a minute for a keyring unlock prompt, then the Zendesk requests.
     start(statusProcess, "auth-status", [], "120s")
   }
+  function startLogin() {
+    loginCancelled = false
+    loginLastLine = ""
+    loginConfiguration = configurations
+    loginSignOuts = signOuts
+    loginInFlight = true
+    // The helper waits up to five minutes for the browser, then for the
+    // token lock (15 s), the keyring (up to three calls of 60 s) and Zendesk
+    // (up to three requests of 20 s): about 560 s in all. Stopped after the
+    // code exchange, it would leave a new sign-in valid at Zendesk that
+    // nobody holds, so the limit is above that.
+    start(loginProcess, "auth-login", ["--port", String(port)], "600s")
+  }
   function signIn() {
-    if (!configured || loginProcess.running || state === "unavailable")
+    if (!configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
       return
+    // Saving connection settings and clicking Sign in can share a single event.
+    if (state === "not_configured")
+      check()
+    beforeLoginState = state
+    beforeLoginError = error
     error = ""
     state = "waiting"
-    loginProcess.lastLine = ""
-    // The helper waits five minutes for the browser.
-    start(loginProcess, "auth-login", ["--port", String(port)], "330s")
+    checkAgain = false
+    if (statusInFlight || statusProcess.running || logoutInFlight || logoutProcess.running) {
+      signInPending = true
+      return
+    }
+    startLogin()
   }
   function cancelSignIn() {
-    loginProcess.running = false
+    signInPending = false
+    if (loginInFlight) {
+      loginCancelled = true
+      loginProcess.running = false
+      return
+    }
+    if (state === "waiting") {
+      state = beforeLoginState
+      error = beforeLoginError
+    }
   }
   function signOut() {
-    if (!configured || logoutProcess.running)
+    if (!configured || logoutInFlight || logoutProcess.running)
       return
+    signInPending = false
     if (loginProcess.running)
       loginProcess.running = false
     signOuts++
+    logoutWasSignedIn = signedIn
+    logoutConfiguration = configurations
+    logoutInFlight = true
     // Up to 30 seconds for a token refresh in flight to finish first.
     start(logoutProcess, "auth-logout", [], "120s")
   }
@@ -114,115 +165,196 @@ QtObject {
   // A helper `error`, translated: a catalog key, then the values for its
   // %1, %2… after U+001F separators.
   function helperText(message) {
-    var parts = String(message || "").split("\u001f")
+    let parts = String(message || "").split("\u001f")
     return FoamyI18n.t(parts[0], parts.slice(1))
   }
 
-  // One JSON reply from the helper.
-  function apply(text, code) {
+  // Apply one helper reply. A queued sign-in needs a successful sign-out.
+  function apply(text, code, keepSignedIn) {
     if (FoamyNative.unavailable(code)) {
+      user = null
+      verified = false
       state = "unavailable"
       error = FoamyI18n.t(FoamyNative.UNAVAILABLE_TEXT)
-      return
+      return false
     }
-    var reply = null
+    let reply = null
     try {
       reply = JSON.parse(text.trim().split("\n").pop())
     } catch (e) {}
     if (!reply) {
-      state = signedIn ? state : "error"
+      state = signedIn || keepSignedIn ? "signed_in" : "error"
+      if (!signedIn) {
+        user = null
+        verified = false
+      }
       error = code === 124 ? FoamyI18n.t("Zendesk didn't answer in time.") : FoamyI18n.t("The Zendesk helper failed.")
-      return
+      return false
     }
-    if (reply.ok) {
+    if (reply.ok === true) {
       state = reply.state
       user = reply.user || null
       verified = reply.verified === true
       error = reply.error ? helperText(reply.error) : ""
-      return
+      return true
     }
     error = reply.error ? helperText(reply.error) : FoamyI18n.t("The Zendesk helper failed.")
     // A failed sign-in, or a sign-out that didn't finish (BUSY, LOCK_UNAVAILABLE:
     // the keyring is cleared but it can't promise nothing is stored again), leaves
     // the previous state, so Sign out stays there to try again. A locked keyring
     // (KEYRING_LOCKED) still holds the sign-in, so it is never shown as signed
-    // out: signed in stays signed in, and a first check is an error that says
-    // why. Anything else is an error state.
-    if (reply.code === "ACCESS_DENIED" || reply.code === "TIMEOUT" || reply.code === "PORT_IN_USE" || reply.code === "BUSY" || reply.code === "LOCK_UNAVAILABLE")
-      state = user ? "signed_in" : "signed_out"
-    else if (reply.code === "KEYRING_LOCKED" && user)
+    // out: signed in stays signed in (also before the user's name was fetched),
+    // and a first check is an error that says why. Anything else is an error state.
+    if (keepSignedIn)
+      state = "signed_in"
+    else if (reply.code === "ACCESS_DENIED" || reply.code === "TIMEOUT" || reply.code === "PORT_IN_USE" || reply.code === "BUSY" || reply.code === "LOCK_UNAVAILABLE")
+      state = state === "waiting" ? beforeLoginState : (signedIn ? "signed_in" : "signed_out")
+    else if (reply.code === "KEYRING_LOCKED" && (signedIn || user))
       state = "signed_in"
     else
       state = "error"
+    if (!signedIn) {
+      user = null
+      verified = false
+    }
+    return false
+  }
+
+  function advanceAccount() {
+    if (statusInFlight || loginInFlight || logoutInFlight)
+      return
+    if (signInPending) {
+      signInPending = false
+      if (configured && state !== "unavailable") {
+        if (beforeLoginState === "not_configured") {
+          // The previous account's process settled before this account could be checked.
+          state = "not_configured"
+          signIn()
+          return
+        }
+        startLogin()
+        return
+      }
+    }
+    if (checkAgain) {
+      checkAgain = false
+      Qt.callLater(check)
+    }
+  }
+
+  function finishStatus(code, text) {
+    if (!statusInFlight)
+      return
+    statusInFlight = false
+    // From before configure(): the check it asked for follows.
+    if (statusConfiguration !== configurations) {
+      if (!signInPending)
+        checkAgain = true
+    } else if (FoamyNative.unavailable(code)) {
+      signInPending = false
+      apply("", code)
+    } else if (statusSignOuts === signOuts) {
+      if (signInPending)
+        state = beforeLoginState
+      if (apply(text, code) && signedIn)
+        signInPending = false
+      if (signInPending) {
+        // Cancellation restores the result of the check that login waited for.
+        beforeLoginState = state
+        beforeLoginError = error
+        state = "waiting"
+        error = ""
+      }
+    }
+    advanceAccount()
+  }
+
+  function finishLogin(code) {
+    if (!loginInFlight)
+      return
+    let last = loginLastLine
+    loginInFlight = false
+    // Stopped by configure(): whatever it brings is for the old address or
+    // client, and the check configure() asked for waited for this exit.
+    if (loginConfiguration !== configurations) {
+      if (!signInPending)
+        checkAgain = true
+    } else if (loginSignOuts === signOuts) {
+      // A final reply still owns the result if it raced with cancellation.
+      if (last === "" && loginCancelled) {
+        state = beforeLoginState
+        error = beforeLoginError
+      } else
+        apply(last, code)
+    }
+    advanceAccount()
+  }
+
+  function finishLogout(code, text) {
+    if (!logoutInFlight)
+      return
+    logoutInFlight = false
+    // As for a sign-in: the new address or client gets its own check.
+    if (logoutConfiguration !== configurations) {
+      if (!signInPending)
+        checkAgain = true
+    } else {
+      // A queued login can start only after the old credential is gone.
+      if (!apply(text, code, logoutWasSignedIn))
+        signInPending = false
+      else if (signInPending) {
+        beforeLoginState = state
+        beforeLoginError = error
+        state = "waiting"
+      }
+    }
+    advanceAccount()
   }
 
   property Process statusProcess: Process {
-    property int signOuts: 0
-    property int configuration: 0
     stdout: StdioCollector {
       id: statusOutput
       waitForEnd: true
-      onStreamFinished: account.statusReplyPending = true
     }
     onExited: function (code) {
-      account.statusReplyPending = false
-      // From before configure(): the check it asked for follows.
-      if (statusProcess.signOuts === account.signOuts && statusProcess.configuration === account.configurations)
-        account.apply(statusOutput.text, code)
-      if (account.checkAgain) {
-        account.checkAgain = false
-        Qt.callLater(account.check)
-      }
+      account.finishStatus(code, statusOutput.text)
     }
+    onRunningChanged: if (!running && account.statusInFlight)
+      account.finishStatus(-1, "")
   }
 
   property Process loginProcess: Process {
-    property string lastLine: ""
-    property int configuration: 0
     stdout: SplitParser {
       onRead: function (line) {
-        var message = null
+        let message = null
         try {
           message = JSON.parse(line)
         } catch (e) {}
         // The helper is listening: hand the authorize URL to the browser
         // (not one for an address or client configure() replaced).
         if (message && message.event === "authorize" && /^https?:\/\//.test(message.url)) {
-          if (loginProcess.configuration === account.configurations)
+          if (account.loginConfiguration === account.configurations)
             Qt.openUrlExternally(message.url)
         } else
-          loginProcess.lastLine = line
+          account.loginLastLine = line
       }
     }
     onExited: function (code) {
-      // Stopped by configure(): whatever it brings is for the old address or
-      // client, and the check configure() asked for waited for this exit.
-      if (loginProcess.configuration !== account.configurations) {
-        Qt.callLater(account.check)
-        return
-      }
-      if (loginProcess.lastLine === "" && code !== 0 && !FoamyNative.unavailable(code)) {
-        // Cancelled (stopped by us) or killed: back to where it was.
-        account.state = account.user ? "signed_in" : "signed_out"
-        return
-      }
-      account.apply(loginProcess.lastLine, code)
+      account.finishLogin(code)
     }
+    onRunningChanged: if (!running && account.loginInFlight)
+      account.finishLogin(-1)
   }
 
   property Process logoutProcess: Process {
-    property int configuration: 0
     stdout: StdioCollector {
       id: logoutOutput
       waitForEnd: true
     }
     onExited: function (code) {
-      // As for a sign-in: the new address or client gets its own check.
-      if (logoutProcess.configuration !== account.configurations) {
-        Qt.callLater(account.check)
-        return
-      }
-      account.apply(logoutOutput.text, code)
+      account.finishLogout(code, logoutOutput.text)
     }
+    onRunningChanged: if (!running && account.logoutInFlight)
+      account.finishLogout(-1, "")
   }
 }

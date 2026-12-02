@@ -39,6 +39,10 @@ const REFRESH_WAIT: Duration = Duration::from_secs(15);
 /// keyring read and write, normally well under a second.
 const LOGOUT_WAIT: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 8 * 1024;
+/// Cap on `user.name`, `user.email` and tokens stored in the keyring record so
+/// the serialized JSON always stays well within `vault::MAX_SECRET` (64 KiB).
+const MAX_USER_TEXT: usize = 256;
+const MAX_TOKEN: usize = 16 * 1024;
 
 pub struct Account<'a> {
     pub client_id: String,
@@ -142,8 +146,14 @@ fn text(value: &Value, key: &str) -> Option<String> {
 fn tokens_from(reply: &Value, user: Option<&Value>) -> Result<Value, Failure> {
     let access = text(reply, "access_token")
         .ok_or_else(|| Failure::coded("HTTP", "Zendesk sent no access token."))?;
+    if access.len() > MAX_TOKEN {
+        return Err(Failure::coded("HTTP", "Zendesk sent an oversized reply."));
+    }
     let mut record = json!({"access_token": access});
     if let Some(refresh) = text(reply, "refresh_token") {
+        if refresh.len() > MAX_TOKEN {
+            return Err(Failure::coded("HTTP", "Zendesk sent an oversized reply."));
+        }
         record["refresh_token"] = json!(refresh);
     }
     if let Some(seconds) = reply.get("expires_in").and_then(Value::as_u64) {
@@ -188,9 +198,12 @@ impl Account<'_> {
         match reply.status {
             200 => {
                 let user = &reply.body["user"];
+                if user["id"].as_u64().filter(|id| *id > 0).is_none() {
+                    return Err(Failure::coded("HTTP", "Zendesk sent no user."));
+                }
                 Ok(json!({
-                    "name": text(user, "name").unwrap_or_default(),
-                    "email": text(user, "email").unwrap_or_default(),
+                    "name": crate::text::short(&text(user, "name").unwrap_or_default(), MAX_USER_TEXT),
+                    "email": crate::text::short(&text(user, "email").unwrap_or_default(), MAX_USER_TEXT),
                 }))
             }
             401 => Err(Failure::coded("UNAUTHORIZED", "Zendesk refused the token.")),
@@ -347,6 +360,9 @@ impl Account<'_> {
                             return Ok(json!({"ok": true, "state": "expired"}));
                         }
                         Err(failure) if failure.code == "SIGNED_OUT" => return Ok(signed_out()),
+                        Err(failure) if failure.code == "KEYRING_UNAVAILABLE" => {
+                            return Err(failure);
+                        }
                         Err(failure) => return Ok(offline(&record, failure)),
                     }
                 }
@@ -419,7 +435,9 @@ impl Account<'_> {
     /// then waits (until `wait` passes) for the redirect to the loopback port.
     /// The code is exchanged and the new pair stored under the token lock,
     /// so a refresh of an older pair can't overwrite it; without a usable
-    /// lock the browser isn't opened (`LOCK_UNAVAILABLE`).
+    /// lock the browser isn't opened (`LOCK_UNAVAILABLE`). A new pair that
+    /// isn't stored (users/me fails, or the keyring refuses it) is revoked,
+    /// and so is a stored pair the new one replaces.
     pub fn login(
         &self,
         port: u16,
@@ -475,6 +493,10 @@ impl Account<'_> {
         drop(listener);
         // Not exchanged without the lock, so no tokens are left unstored.
         let _token_lock = self.token_lock(REFRESH_WAIT).map_err(no_login_lock)?;
+        // The pair this sign-in replaces. Read before the exchange, so a slow
+        // keyring adds no time between getting the new pair and storing it.
+        // Best effort: a keyring that can't be read now leaves it unrevoked.
+        let replaced = self.stored().ok().flatten();
         // Codes live for 120 seconds: exchange at once.
         let reply = self.client.request(
             "POST",
@@ -493,13 +515,25 @@ impl Account<'_> {
             return Err(refused(&reply));
         }
         let mut record = tokens_from(&reply.body, None)?;
-        let user = self.me(&text(&record, "access_token").unwrap_or_default())?;
+        // A pair that isn't stored would stay valid at Zendesk with nobody
+        // holding it: revoke it when the user can't be read, and when the
+        // keyring doesn't take it.
+        let user = match self.me(&text(&record, "access_token").unwrap_or_default()) {
+            Ok(user) => user,
+            Err(failure) => {
+                self.revoke(&record);
+                return Err(failure);
+            }
+        };
         record["user"] = user.clone();
-        // Not stored, the new pair would be left valid at Zendesk: revoke it.
         // Nothing changed in the keyring, so the keyring's error says why.
         if let Err(failure) = self.vault.put(&record.to_string()) {
             self.revoke(&record);
             return Err(failure);
+        }
+        // Nobody holds the replaced pair any more.
+        if let Some(old) = replaced.filter(|old| !same_pair(old, &record)) {
+            self.revoke(&old);
         }
         Ok(json!({"ok": true, "state": "signed_in", "user": user, "verified": true}))
     }
@@ -692,24 +726,48 @@ mod tests {
         (base, seen)
     }
 
+    /// A directory that is removed when dropped, also when the test fails.
+    struct Dir(PathBuf);
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An [`Account`] that owns its lock directory: the directory goes when
+    /// the account does, so no test run leaves one behind.
+    struct Helper<'a> {
+        account: Account<'a>,
+        _locks: Dir,
+    }
+
+    impl<'a> std::ops::Deref for Helper<'a> {
+        type Target = Account<'a>;
+        fn deref(&self) -> &Account<'a> {
+            &self.account
+        }
+    }
+
+    impl std::ops::DerefMut for Helper<'_> {
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.account
+        }
+    }
+
     /// Like one helper process: its own account, with a lock directory of
     /// its own, so tests running in parallel don't wait for each other
     /// (tests that race helpers share one, see `locked`).
-    fn account<'a>(base: &str, vault: &'a Memory) -> Account<'a> {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let locks = std::env::temp_dir()
-            .join(format!(
-                "foamy-zendesk-test-{}-accounts",
-                std::process::id()
-            ))
-            .join(n.to_string());
-        std::fs::create_dir_all(&locks).unwrap();
-        Account {
-            client_id: "foamy".into(),
-            client: Client::new(base.into(), Duration::from_secs(5)),
-            vault,
-            locks: Ok(locks),
+    fn account<'a>(base: &str, vault: &'a Memory) -> Helper<'a> {
+        let locks = lock_dir("account");
+        Helper {
+            account: Account {
+                client_id: "foamy".into(),
+                client: Client::new(base.into(), Duration::from_secs(5)),
+                vault,
+                locks: Ok(locks.clone()),
+            },
+            _locks: Dir(locks),
         }
     }
 
@@ -745,17 +803,19 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (404, json!({})),
         }));
         let vault = Memory::default();
         let port = free_port();
+        let mut challenge = String::new();
         let result = account(&base, &vault)
             .login(port, Duration::from_secs(10), |url| {
                 assert!(url.starts_with(&format!("{base}/oauth/authorizations/new?")));
                 assert_eq!(query(url, "code_challenge_method"), "S256");
                 let state = query(url, "state");
+                challenge = query(url, "code_challenge");
                 std::thread::spawn(move || {
                     // A stray request and a stale tab first: both refused, the wait goes on.
                     assert!(browser(port, "/favicon.ico".into()).starts_with("HTTP/1.1 404"));
@@ -783,6 +843,12 @@ mod tests {
         assert!(exchange.get("client_secret").is_none());
         let verifier = exchange["code_verifier"].as_str().unwrap();
         assert_eq!(verifier.len(), 43);
+        // Zendesk refuses the exchange unless the two belong together.
+        assert_eq!(
+            challenge,
+            oauth::challenge(verifier),
+            "the URL's challenge is the S256 of the exchanged verifier"
+        );
         assert_eq!(seen[1].2, "Bearer A1");
         let stored: Value = serde_json::from_str(&vault.get().unwrap().unwrap()).unwrap();
         assert_eq!(
@@ -807,7 +873,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (204, Value::Null),
         }));
@@ -825,6 +891,93 @@ mod tests {
         assert_eq!(failure.code, "KEYRING_UNAVAILABLE");
         assert_eq!(revoked(&seen), ["Bearer A1"]);
         assert!(vault.held().is_none());
+    }
+
+    /// Zendesk issued the pair but users/me fails (Zendesk is down, or it
+    /// refuses the token): the sign-in fails with that error, and the pair,
+    /// never stored, is revoked.
+    #[test]
+    fn a_login_whose_user_check_fails_revokes_the_new_pair() {
+        for (status, code) in [(503u16, "HTTP"), (401, "UNAUTHORIZED")] {
+            let (base, seen) = fake(Box::new(move |method, path, _| match (method, path) {
+                ("POST", "/oauth/tokens") => (
+                    200,
+                    json!({"access_token": "A1", "refresh_token": "R1", "expires_in": 1800}),
+                ),
+                ("GET", "/api/v2/users/me.json") => (status, json!({})),
+                _ => (204, Value::Null),
+            }));
+            let vault = Memory::default();
+            let port = free_port();
+            let failure = account(&base, &vault)
+                .login(port, Duration::from_secs(10), |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?code=C1&state={state}"))
+                    });
+                })
+                .unwrap_err();
+            assert_eq!(failure.code, code, "HTTP {status}");
+            assert_eq!(revoked(&seen), ["Bearer A1"], "HTTP {status}");
+            assert!(vault.held().is_none(), "HTTP {status}");
+        }
+    }
+
+    /// A sign-in over a stored one (the panel offered Sign in because the
+    /// check failed): once the new pair is stored, the replaced pair would
+    /// stay valid at Zendesk with nobody holding it, so it is revoked. When
+    /// the new pair isn't stored, the old one stays and only the new is revoked.
+    #[test]
+    fn a_login_over_a_stored_pair_revokes_the_pair_it_replaces() {
+        for (case, me_status, read_only, result, revokes, kept) in [
+            ("stored", 200u16, false, "signed_in", "Bearer A1", "A2"),
+            (
+                "keyring refuses",
+                200,
+                true,
+                "KEYRING_UNAVAILABLE",
+                "Bearer A2",
+                "A1",
+            ),
+            ("missing user", 200, false, "HTTP", "Bearer A2", "A1"),
+            ("invalid id", 200, false, "HTTP", "Bearer A2", "A1"),
+            ("user check fails", 503, false, "HTTP", "Bearer A2", "A1"),
+        ] {
+            let (base, seen) = fake(Box::new(move |method, path, _| match (method, path) {
+                ("POST", "/oauth/tokens") => (
+                    200,
+                    json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 1800}),
+                ),
+                ("GET", "/api/v2/users/me.json") => (
+                    me_status,
+                    match case {
+                        "missing user" => json!({}),
+                        "invalid id" => json!({"user": {"id": -1, "name": "Alex"}}),
+                        _ => json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
+                    },
+                ),
+                _ => (204, Value::Null),
+            }));
+            let vault = Memory::default();
+            vault
+                .put(&json!({"access_token": "A1", "refresh_token": "R1"}).to_string())
+                .unwrap();
+            vault.read_only.store(read_only, Ordering::SeqCst);
+            let port = free_port();
+            let answer = account(&base, &vault).login(port, Duration::from_secs(10), |url| {
+                let state = query(url, "state");
+                std::thread::spawn(move || {
+                    browser(port, format!("/callback?code=C1&state={state}"))
+                });
+            });
+            match answer {
+                Ok(reply) => assert_eq!(reply["state"], result, "{case}"),
+                Err(failure) => assert_eq!(failure.code, result, "{case}"),
+            }
+            assert_eq!(revoked(&seen), [revokes], "{case}");
+            let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+            assert_eq!(stored["access_token"], kept, "{case}");
+        }
     }
 
     #[test]
@@ -856,8 +1009,7 @@ mod tests {
 
     #[test]
     fn a_second_login_is_busy_while_one_waits() {
-        let dir = std::env::temp_dir().join(format!("foamy-zendesk-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = lock_dir("busy-login");
         let held = FileLock::try_exclusive(&dir.join("login.lock")).unwrap();
         assert!(held.is_some());
         let vault = Memory::default();
@@ -892,7 +1044,7 @@ mod tests {
             ),
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (400, json!({"error": "invalid_grant"})),
         }));
@@ -960,6 +1112,73 @@ mod tests {
                 .status()
                 .unwrap()["state"],
             "signed_out"
+        );
+    }
+
+    /// A keyring that answers its first `readable` reads and then can't be
+    /// read at all (say, secret-tool stopped answering).
+    struct Fading {
+        memory: Memory,
+        readable: usize,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Vault for Fading {
+        fn get(&self) -> Result<Option<String>, Failure> {
+            if self.reads.fetch_add(1, Ordering::SeqCst) >= self.readable {
+                return Err(crate::vault::unavailable("the keyring didn't answer"));
+            }
+            self.memory.get()
+        }
+        fn put(&self, secret: &str) -> Result<(), Failure> {
+            self.memory.put(secret)
+        }
+        fn delete(&self) -> Result<(), Failure> {
+            self.memory.delete()
+        }
+    }
+
+    /// The keyring stops answering before a renewal reads it again: the
+    /// check fails with the keyring's error, whether the renewal was due or
+    /// followed a refused token, and Zendesk is never asked for a new pair.
+    #[test]
+    fn a_keyring_that_stops_answering_during_a_check_is_one_error() {
+        let (base, seen) = fake(Box::new(|method, path, _| match (method, path) {
+            ("POST", "/oauth/tokens") => (
+                200,
+                json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 1800}),
+            ),
+            ("GET", "/api/v2/users/me.json") => (401, json!({"error": "invalid_token"})),
+            _ => (204, Value::Null),
+        }));
+        for (what, expires_in) in [("due", 10), ("refused", 3600)] {
+            let pair =
+                json!({"access_token": "A1", "refresh_token": "R1", "expires_at": now() + expires_in})
+                    .to_string();
+            let vault = Fading {
+                memory: Memory::default(),
+                readable: 1,
+                reads: Default::default(),
+            };
+            vault.memory.put(&pair).unwrap();
+            let unused = Memory::default();
+            let mut helper = account(&base, &unused);
+            helper.vault = &vault;
+            let failure = helper.status().expect_err(what);
+            assert_eq!(failure.code, "KEYRING_UNAVAILABLE", "{what}");
+            assert_eq!(
+                vault.memory.held().as_deref(),
+                Some(pair.as_str()),
+                "{what}"
+            );
+        }
+        assert!(
+            !seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request.0 == "POST"),
+            "no pair was spent"
         );
     }
 
@@ -1063,8 +1282,10 @@ mod tests {
         );
     }
 
-    /// An agent in 25 groups whose own search has more than one page.
-    fn crowded(more_mine: bool, groups: usize) -> (String, Log) {
+    /// An agent in `groups` groups whose own search has 100 results (more
+    /// when `more_mine`); with `extra`, one newer unassigned ticket in the
+    /// first group.
+    fn crowded(more_mine: bool, groups: usize, extra: bool) -> (String, Log) {
         fake(Box::new(move |_, path, _| {
             let path = path.to_string();
             let ticket = |id: u64| {
@@ -1093,6 +1314,13 @@ mod tests {
                         json!({"results": page, "count": 100, "next_page": null}),
                     )
                 }
+            } else if extra && path.contains("assignee%3Anone%20group%3A100&") {
+                (
+                    200,
+                    json!({"results": [{"id": 1000, "result_type": "ticket", "subject": "New", "status": "new",
+                    "assignee_id": null, "group_id": 100, "requester_id": 7, "updated_at": "2026-11-07T00:00:00Z"}],
+                    "count": 1, "next_page": null}),
+                )
             } else if path.contains("assignee%3Anone") {
                 (200, json!({"results": [], "count": 0, "next_page": null}))
             } else if path.contains("/comments.json") {
@@ -1112,29 +1340,47 @@ mod tests {
             .put(&json!({"access_token": "A1"}).to_string())
             .unwrap();
         let none = serde_json::Map::new();
-        for (more_mine, groups, expected) in [
-            (false, 20, json!({"tickets": false, "groups": false})),
-            (true, 20, json!({"tickets": true, "groups": false})),
-            (false, 25, json!({"tickets": false, "groups": true})),
+        // (more_mine, groups, extra, truncated): complete; own search with
+        // more pages; past 20 groups; one page each but 101 in the merged list.
+        for (more_mine, groups, extra, expected) in [
+            (false, 20, false, json!({"tickets": false, "groups": false})),
+            (true, 20, false, json!({"tickets": true, "groups": false})),
+            (false, 25, false, json!({"tickets": false, "groups": true})),
+            (false, 20, true, json!({"tickets": true, "groups": false})),
         ] {
-            let (base, seen) = crowded(more_mine, groups);
+            let row = format!("{more_mine} {groups} {extra}");
+            let (base, seen) = crowded(more_mine, groups, extra);
             let reply = crate::tickets::fetch(&account(&base, &vault), &none).unwrap();
-            assert_eq!(reply["tickets"].as_array().unwrap().len(), 100);
-            assert_eq!(reply["truncated"], expected, "{more_mine} {groups}");
+            let tickets = reply["tickets"].as_array().unwrap();
+            assert_eq!(tickets.len(), 100, "{row}");
+            assert_eq!(reply["truncated"], expected, "{row}");
+            if extra {
+                let ids: Vec<&str> = tickets.iter().map(|t| t["id"].as_str().unwrap()).collect();
+                assert_eq!(ids[0], "1000", "the newest first");
+                // Ticket 60 is the only one updated at minute 00: the oldest.
+                assert!(!ids.contains(&"60"), "the oldest one is the one cut");
+            }
+            let seen = seen.lock().unwrap();
             let searches = seen
-                .lock()
-                .unwrap()
                 .iter()
                 .filter(|request| request.1.contains("assignee%3Anone"))
                 .count();
-            assert_eq!(searches, 20, "at most 20 group searches");
+            assert_eq!(searches, 20, "at most 20 group searches, {row}");
+            let fetches = seen
+                .iter()
+                .filter(|request| request.1.contains("/comments.json"))
+                .count();
+            assert_eq!(fetches, 25, "at most 25 comment fetches per run, {row}");
+            let deferred = tickets.iter().filter(|t| t["deferred"] == true).count();
+            assert_eq!(deferred, 75, "the rest come next run, {row}");
         }
     }
 
     #[test]
     fn one_run_sends_about_8_mb_of_comments_and_defers_the_rest() {
         // Ten changed tickets with 20 comments of 16384 four-byte characters
-        // each: about 1.3 MB of comments per ticket, 13 MB in all.
+        // each: about 1.3 MB of comments per ticket, 13 MB in all. A higher id
+        // is a newer ticket, so only the helper's sort puts ticket 10 first.
         let (base, _) = fake(Box::new(|_, path, _| {
             let path = path.to_string();
             if path == "/api/v2/users/me.json" {
@@ -1144,7 +1390,7 @@ mod tests {
             } else if path.contains("assignee%3Ame") {
                 let page: Vec<Value> = (1..=10u64)
                     .map(|id| json!({"id": id, "result_type": "ticket", "subject": "T", "status": "open", "assignee_id": 7,
-                                     "requester_id": 7, "updated_at": format!("2026-11-06T09:{:02}:00Z", 60 - id)}))
+                                     "requester_id": 7, "updated_at": format!("2026-11-06T09:{:02}:00Z", 40 + id)}))
                     .collect();
                 (200, json!({"results": page, "count": 10}))
             } else if path.contains("/comments.json") {
@@ -1171,7 +1417,7 @@ mod tests {
             .filter(|t| t["comments"].is_array())
             .map(|t| t["id"].as_str().unwrap())
             .collect();
-        assert_eq!(with, ["1", "2", "3", "4", "5", "6"], "the newest first");
+        assert_eq!(with, ["10", "9", "8", "7", "6", "5"], "the newest first");
         assert!(tickets[6..].iter().all(|t| t["deferred"] == true));
         let size = reply.to_string().len();
         assert!(
@@ -1254,6 +1500,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failure.code, "SIGNED_OUT");
+    }
+
+    /// On `EXPIRED` the panel asks for a new sign-in; the other refusals are
+    /// shown as they are.
+    #[test]
+    fn fetch_maps_zendesk_s_refusals_to_codes() {
+        for (status, code) in [
+            (401u16, "EXPIRED"),
+            (403, "FORBIDDEN"),
+            (429, "RATE_LIMITED"),
+            (503, "HTTP"),
+        ] {
+            let (base, _) = fake(Box::new(move |_, _, _| (status, json!({}))));
+            let vault = Memory::default();
+            // No `expires_at`: no renewal, so the first request (users/me) gets the status.
+            vault
+                .put(&json!({"access_token": "A1"}).to_string())
+                .unwrap();
+            let failure = crate::tickets::fetch(&account(&base, &vault), &serde_json::Map::new())
+                .unwrap_err();
+            assert_eq!(failure.code, code, "HTTP {status}");
+            if status == 503 {
+                assert_eq!(failure.message, "Zendesk answered HTTP %1.\u{1f}503");
+            }
+        }
     }
 
     #[test]
@@ -1385,15 +1656,25 @@ mod tests {
 
     /// A fresh lock directory for one test (like `$XDG_RUNTIME_DIR/foamy-zendesk`).
     fn lock_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("foamy-zendesk-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        use std::os::unix::fs::DirBuilderExt;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..100 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "foamy-zendesk-test-{}-{name}-{n}",
+                std::process::id()
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+                Ok(()) => return dir,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("failed to create private fixture: {error}"),
+            }
+        }
+        panic!("could not reserve a unique fixture directory");
     }
 
     /// Another helper process: its own account, the same keyring and locks.
-    fn locked<'a>(base: &str, vault: &'a Memory, dir: &Path) -> Account<'a> {
+    fn locked<'a>(base: &str, vault: &'a Memory, dir: &Path) -> Helper<'a> {
         let mut account = account(base, vault);
         account.locks = Ok(dir.to_owned());
         account
@@ -1476,7 +1757,7 @@ mod tests {
                 held.pause();
                 (
                     200,
-                    json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                    json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
                 )
             }
             _ => (204, Value::Null),
@@ -1637,7 +1918,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    fn without_locks<'a>(base: &str, vault: &'a Memory, locks: &Locks) -> Account<'a> {
+    fn without_locks<'a>(base: &str, vault: &'a Memory, locks: &Locks) -> Helper<'a> {
         let mut account = account(base, vault);
         account.locks = locks.clone();
         account
@@ -1722,7 +2003,6 @@ mod tests {
                 fetched == "LOCK_UNAVAILABLE" || fetched == "SIGNED_OUT",
                 "{what}: {fetched}"
             );
-            std::thread::sleep(Duration::from_millis(400));
             assert!(
                 vault.get().unwrap().is_none(),
                 "{what}: no sign-in survives"
@@ -1796,7 +2076,7 @@ mod tests {
         let (base, seen) = fake(Box::new(|method, path, _| match (method, path) {
             ("GET", "/api/v2/users/me.json") => (
                 200,
-                json!({"user": {"name": "Alex", "email": "alex@acme.com"}}),
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
             ),
             _ => (200, json!({"access_token": "A2", "refresh_token": "R2"})),
         }));
@@ -1871,5 +2151,59 @@ mod tests {
         }
         assert!(seen.lock().unwrap().is_empty());
         cleanup(root);
+    }
+
+    #[test]
+    fn oversized_user_fields_are_capped_within_the_keyring_secret_limit() {
+        use std::os::unix::fs::PermissionsExt;
+        let huge_name = "N".repeat(50_000);
+        let huge_email = format!("{}@acme.com", "e".repeat(50_000));
+        let (base, _) = fake(Box::new(move |method, path, _| match (method, path) {
+            ("POST", "/oauth/tokens") => (
+                200,
+                json!({"access_token": "A1", "refresh_token": "R1", "expires_in": 1800}),
+            ),
+            ("GET", "/api/v2/users/me.json") => (
+                200,
+                json!({"user": {"id": 7, "name": huge_name, "email": huge_email}}),
+            ),
+            _ => (404, json!({})),
+        }));
+        let dir = Dir(lock_dir("huge-user"));
+        let script = dir.0.join("secret-tool");
+        std::fs::write(&script, include_str!("../tests/fake-secret-tool.sh")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let tool =
+            crate::vault::SecretTool::with_program(script.into(), "acme.zendesk.com", "foamy");
+        let acc = Account {
+            client_id: "foamy".into(),
+            client: Client::new(base, Duration::from_secs(5)),
+            vault: &tool,
+            locks: Ok(dir.0.clone()),
+        };
+        let port = free_port();
+        let reply = acc
+            .login(port, Duration::from_secs(5), |url| {
+                let state = query(url, "state");
+                std::thread::spawn(move || {
+                    browser(port, format!("/callback?code=c1&state={state}"));
+                });
+            })
+            .unwrap();
+        let expected_name = format!("{}…", "N".repeat(256));
+        let expected_email = format!("{}…", "e".repeat(256));
+        assert_eq!(reply["user"]["name"].as_str(), Some(expected_name.as_str()));
+        assert_eq!(
+            reply["user"]["email"].as_str(),
+            Some(expected_email.as_str())
+        );
+        // Stored JSON fits well within MAX_SECRET, so status() and access_token() succeed.
+        assert_eq!(acc.access_token().unwrap(), "A1");
+        let checked = acc.status().unwrap();
+        assert_eq!(checked["state"], "signed_in");
+        assert_eq!(
+            checked["user"]["name"].as_str(),
+            Some(expected_name.as_str())
+        );
     }
 }

@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-zendesk-helper`
 
-- `bin/aarch64/foamy-zendesk-helper`: sha256 `64af294f5c72ca00501fa03ded8cad8c38606449b44291f227ec02122a68c5f7`
-- `bin/x86_64/foamy-zendesk-helper`: sha256 `f92ed19302068923e5aedab443ae3f0f74a65cdda26ba8e8e6f9b5d359336fcf`
-- `native/native.pin`: source `7f61404f8a0d8b67b41aad96c3a1dd4aa4b7d404e60d3abce0f7abf9be145a1a`, toolchain 1.99.1
+- `bin/aarch64/foamy-zendesk-helper`: sha256 `198d36b93bc65cf296dd32dc5768ad6fb5170ae70559fd1c8a4a324e66743786`
+- `bin/x86_64/foamy-zendesk-helper`: sha256 `f7569bd4299ff6d2d253695877d6882fdbc20a5fb99eb097e3692ac419fd5dd7`
+- `native/native.pin`: source `dee303b5b382f0ac7d813585b04aa5f63124c7c1042aa8fcd910baa4d3c4ccc5`, toolchain 1.99.1
 
 ### Crates linked into `foamy-zendesk-helper`
 
@@ -57,7 +57,7 @@ First-party crates (not third-party code, listed for completeness):
 
 | Crate | Version | Source | License | Arches | Notices |
 |---|---|---|---|---|---|
-| foamy-helper | 0.1.2 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N7](#n7) |
+| foamy-helper | 0.1.3 | `kit/rust/foamy-helper/` (foamy-kit, vendored) | MIT | both | [N7](#n7) |
 | foamy-zendesk-helper | 0.1.0 | `native/` (this plugin) | MIT | both | `LICENSE` |
 
 ### Toolchain code linked into `foamy-zendesk-helper`
@@ -426,7 +426,7 @@ DEALINGS IN THE SOFTWARE.
 
 ### N7
 
-Shipped by: foamy-helper 0.1.2 (foamy-kit's LICENSE).
+Shipped by: foamy-helper 0.1.3 (foamy-kit's LICENSE).
 
 ```text
 MIT License

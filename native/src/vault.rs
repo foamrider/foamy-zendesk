@@ -23,7 +23,9 @@ use foamy_helper::child::Bounded;
 const SERVICE: &str = "foamy-zendesk";
 /// secret-tool may wait for a keyring unlock prompt.
 const TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_SECRET: usize = 64 * 1024;
+pub const MAX_SECRET: usize = 64 * 1024;
+/// Leaves room under [`MAX_SECRET`] for `secret-tool search`'s item headers.
+const MAX_STORED: usize = MAX_SECRET - 4096;
 
 pub fn unavailable(detail: &str) -> Failure {
     let detail = detail.lines().next().unwrap_or("").trim();
@@ -72,6 +74,15 @@ impl SecretTool {
         }
     }
 
+    #[cfg(test)]
+    pub fn with_program(program: OsString, host: &str, client_id: &str) -> SecretTool {
+        SecretTool {
+            program,
+            host: host.into(),
+            client_id: client_id.into(),
+        }
+    }
+
     fn command(&self, verb: &str) -> Bounded {
         let mut command = Bounded::new(&self.program).arg(verb);
         if verb == "store" {
@@ -79,6 +90,7 @@ impl SecretTool {
         }
         command
             .args([
+                "--",
                 "service",
                 SERVICE,
                 "host",
@@ -159,6 +171,9 @@ impl Vault for SecretTool {
     }
 
     fn put(&self, secret: &str) -> Result<(), Failure> {
+        if secret.len() > MAX_STORED {
+            return Err(unavailable("secret-tool's answer was too long"));
+        }
         let output = SecretTool::run(self.command("store").stdin(secret.as_bytes().to_vec()))?;
         if output.success() {
             Ok(())
@@ -214,6 +229,9 @@ impl Vault for Memory {
         }
     }
     fn put(&self, secret: &str) -> Result<(), Failure> {
+        if secret.len() > MAX_STORED {
+            return Err(unavailable("secret-tool's answer was too long"));
+        }
         if self.is_locked() {
             return Err(unavailable("Cannot create an item in a locked collection"));
         }
@@ -234,24 +252,31 @@ impl Vault for Memory {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/dir.rs"]
+mod fixture;
+
+#[cfg(test)]
 mod tests {
+    use super::fixture::Dir;
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     /// `tests/fake-secret-tool.sh` in a directory of its own, which holds
     /// its state (the item, whether it is locked, its log).
-    fn fake(tag: &str) -> (PathBuf, SecretTool) {
-        let dir =
-            std::env::temp_dir().join(format!("foamy-zendesk-vault-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("secret-tool");
+    fn fake(tag: &str) -> (Dir, SecretTool) {
+        let dir = Dir::reserve(tag, None);
+        let script = dir.0.join("secret-tool");
         std::fs::write(&script, include_str!("../tests/fake-secret-tool.sh")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let mut tool = SecretTool::new("acme.zendesk.com", "foamy");
         tool.program = script.into();
         (dir, tool)
+    }
+
+    #[test]
+    fn vault_fixture_preserves_existing_marker() {
+        super::fixture::check_fixture_collision(|| fake("collision").0);
     }
 
     fn set(dir: &Path, item: bool, locked: bool) {
@@ -287,7 +312,7 @@ mod tests {
             ("locked without it", false, true, "none", "ok", false),
         ];
         for (case, item, locked, get, delete, left) in cases {
-            set(&dir, item, locked);
+            set(&dir.0, item, locked);
             let got = match tool.get() {
                 Ok(Some(secret)) => {
                     assert_eq!(secret, r#"{"access_token":"A1"}"#, "{case}");
@@ -303,36 +328,72 @@ mod tests {
             };
             assert_eq!(deleted, delete, "delete, {case}");
             assert_eq!(
-                dir.join("item").exists(),
+                dir.0.join("item").exists(),
                 left,
                 "the item after delete, {case}"
             );
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_silent_miss_is_checked_and_any_other_failure_is_an_error() {
         let (dir, tool) = fake("failures");
-        set(&dir, false, false);
-        std::fs::write(dir.join("search-fails"), "").unwrap();
+        set(&dir.0, false, false);
+        std::fs::write(dir.0.join("search-fails"), "").unwrap();
         // Not found, but whether it is there can't be told: an error, not "absent".
         assert_eq!(code(tool.get()), "KEYRING_UNAVAILABLE");
         assert_eq!(code(tool.delete()), "KEYRING_UNAVAILABLE");
-        std::fs::remove_file(dir.join("search-fails")).unwrap();
-        std::fs::write(dir.join("lookup-dies"), "").unwrap();
+        std::fs::remove_file(dir.0.join("search-fails")).unwrap();
+        std::fs::write(dir.0.join("lookup-dies"), "").unwrap();
         let failure = tool.get().unwrap_err();
         assert_eq!(failure.code, "KEYRING_UNAVAILABLE");
         assert!(failure.message.contains("signal"), "{}", failure.message);
-        // A found item is read without asking `search`.
-        std::fs::remove_file(dir.join("lookup-dies")).unwrap();
-        set(&dir, true, false);
-        std::fs::remove_file(dir.join("log")).unwrap();
-        assert!(tool.get().unwrap().is_some());
+    }
+
+    /// `store` gets the secret on stdin, never in argv, under the label and
+    /// the attributes `lookup` finds it by; a store the keyring refuses is an
+    /// error, so a sign-in it did not take is revoked, never kept as stored.
+    #[test]
+    fn a_stored_secret_goes_on_stdin_under_the_lookup_attributes() {
+        let (dir, tool) = fake("store");
+        set(&dir.0, false, false);
+        let secret = r#"{"access_token":"S3CRET"}"#;
+        tool.put(secret).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.0.join("item")).unwrap(), secret);
+        assert_eq!(tool.get().unwrap().as_deref(), Some(secret));
+        // The exact argv of both runs: the secret is in neither.
+        let attributes = "-- service foamy-zendesk host acme.zendesk.com client foamy";
         assert_eq!(
-            std::fs::read_to_string(dir.join("log")).unwrap(),
-            "lookup\n"
+            std::fs::read_to_string(dir.0.join("log")).unwrap(),
+            format!(
+                "store --label=Foamy Zendesk (acme.zendesk.com) {attributes}\nlookup {attributes}\n"
+            )
         );
-        std::fs::remove_dir_all(&dir).unwrap();
+        // A locked collection refuses the item: the keyring's words, never success.
+        set(&dir.0, false, true);
+        let failure = tool
+            .put(secret)
+            .expect_err("a store the keyring refuses is an error");
+        assert_eq!(failure.code, "KEYRING_UNAVAILABLE");
+        assert!(
+            failure
+                .message
+                .ends_with("\u{1f}secret-tool: Cannot create an item in a locked collection"),
+            "{}",
+            failure.message
+        );
+    }
+
+    /// `SecretTool` passes `--` before its attribute pairs so a value starting
+    /// with `-` can never be parsed as a `secret-tool` option (e.g. `--help`
+    /// exiting 0 without storing anything).
+    #[test]
+    fn attributes_follow_end_of_options_marker() {
+        let (dir, tool) = fake("dash");
+        set(&dir.0, false, false);
+        let dashed = SecretTool::with_program(tool.program.clone(), "acme.zendesk.com", "--help");
+        let secret = r#"{"access_token":"S3CRET"}"#;
+        dashed.put(secret).unwrap();
+        assert_eq!(dashed.get().unwrap().as_deref(), Some(secret));
     }
 }

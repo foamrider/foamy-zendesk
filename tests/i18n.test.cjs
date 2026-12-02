@@ -1,7 +1,8 @@
 // Every text the plugin can show has an English entry and a Norwegian one with
 // the same placeholders: literals passed to FoamyI18n (the plugin's and the
-// synced kit components'), and the texts passed through as data (ticket
-// statuses and priorities, day names, settings errors and the helper's errors).
+// synced kit components', with SafeTextField's menu labels), and the texts
+// passed through as data (ticket statuses and priorities, day names, settings
+// and paste errors, and the helper's errors).
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -24,6 +25,10 @@ function literals() {
   for (const file of sources) {
     for (const [, fn, key] of code(read(file)).matchAll(/FoamyI18n\.(tn?)\("((?:[^"\\]|\\.)*)"/g))
       found.push({ file, fn, key: JSON.parse(`"${key}"`) });
+    // SafeTextField's context menu labels go through its `translate`, which
+    // the kit's settings fields and schedule days set to FoamyI18n.t.
+    for (const [, key] of code(read(file)).matchAll(/\btranslate\("((?:[^"\\]|\\.)*)"/g))
+      found.push({ file, fn: 't', key: JSON.parse(`"${key}"`) });
     // The kit's FoamyI18n calls its own t/tn.
     if (file.endsWith('FoamyI18n.qml'))
       for (const [, fn, key] of code(read(file)).matchAll(/\breturn (tn?)\("((?:[^"\\]|\\.)*)"/g)) found.push({ file, fn, key });
@@ -68,17 +73,20 @@ function messageConstant(modules, name) {
   return undefined;
 }
 
+// The texts kit components hand the plugin to translate (the paste errors
+// the settings fields show, the helper's unavailable text, the settings save
+// errors), from the kit's own list of them.
+function kitTexts() {
+  return require('../kit/i18n-texts.json').map(entry => entry.text);
+}
+
 function dataKeys() {
   const tickets = read('native/src/tickets.rs');
   const mapped = name => [...tickets.match(new RegExp(`fn ${name}\\([\\s\\S]*?\\n}`))[0].matchAll(/=> "([^"]+)"/g)].map(m => m[1]);
-  const prefs = read('kit/FoamyPrefs.js');
-  const queue = read('kit/FoamyPrefsQueue.qml');
   return [
     ...mapped('status'), ...mapped('priority'),
     ...Schema.dayLabels,
-    read('kit/FoamyNative.js').match(/UNAVAILABLE_TEXT = "([^"]+)"/)[1],
-    ...[...prefs.matchAll(/^var [A-Z_]+ = "([^"]+)"/gm)].map(m => m[1]),
-    ...[...queue.matchAll(/error = "([^"]+)"/g)].map(m => m[1]),
+    ...kitTexts(),
   ];
 }
 

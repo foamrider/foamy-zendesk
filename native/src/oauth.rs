@@ -40,6 +40,7 @@ pub fn validate_client_id(input: &str) -> Result<String, Failure> {
     let id = input.trim();
     let valid = !id.is_empty()
         && id.len() <= 128
+        && !id.starts_with('-')
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
@@ -209,17 +210,34 @@ mod tests {
         ] {
             assert_eq!(normalize_address(input).unwrap(), "acme.zendesk.com");
         }
+        // The longest DNS label is accepted. Model.host in the panel must give
+        // the same answers for these rows: both must agree on the host.
+        // tests/model.test.cjs "ticket links use the configured account only"
+        // holds the same rows.
+        let longest = "a".repeat(63);
+        assert_eq!(
+            normalize_address(&longest).unwrap(),
+            format!("{longest}.zendesk.com")
+        );
+        let too_long = "a".repeat(64);
         for input in [
             "",
             "-acme",
+            "acme-",
+            too_long.as_str(),
+            "zendesk.com",
+            "http://acme.zendesk.com",
+            "acme.zendesk.com.evil.com",
+            "evil.com",
             "acme.example.com",
             "ac me",
             "https://evil.com/x.zendesk.com",
             "a/b",
+            "acme/x",
         ] {
             assert_eq!(
-                normalize_address(input).unwrap_err().code,
-                "INVALID_ARGUMENT",
+                normalize_address(input).map_err(|failure| failure.code),
+                Err("INVALID_ARGUMENT".to_string()),
                 "{input}"
             );
         }
@@ -231,8 +249,14 @@ mod tests {
             validate_client_id(" foamy_zendesk-1 ").unwrap(),
             "foamy_zendesk-1"
         );
-        assert!(validate_client_id("has space").is_err());
-        assert!(validate_client_id("").is_err());
+        assert_eq!(validate_client_id("_foamy.1").unwrap(), "_foamy.1");
+        for bad in ["has space", "", "-x", "--help", " --all "] {
+            assert_eq!(
+                validate_client_id(bad).map_err(|failure| failure.code),
+                Err("INVALID_ARGUMENT".to_string()),
+                "{bad}"
+            );
+        }
         assert_eq!(validate_port("47823").unwrap(), 47823);
         for port in ["80", "0", "70000", "x", ""] {
             assert!(validate_port(port).is_err(), "{port}");

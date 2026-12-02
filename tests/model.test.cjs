@@ -1,10 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const Model = require('../Model.js');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const FoamyText = require('../kit/node-loader.cjs').load('FoamyText');
+const modelFile = path.join(__dirname, '..', 'Model.js');
+const modelModule = { exports: {} };
+vm.compileFunction(
+  fs.readFileSync(modelFile, 'utf8').replace(/^\s*\.(?:pragma|import)\b.*$/gm, ''),
+  ['module', 'exports', 'FoamyText'],
+  { filename: modelFile },
+)(modelModule, modelModule.exports, FoamyText);
+const Model = modelModule.exports;
 const Fixtures = require('../preview/Fixtures.js');
-// The kit's schedule, with this plugin's settings and cases.
-const Schedule = require('../kit/node-loader.cjs').load('FoamySchedule');
-// Its objects come from the loader's own realm; compare them as plain data.
+// Compare objects as plain data (drops undefined fields).
 const plain = value => JSON.parse(JSON.stringify(value));
 const Schema = require('../Preferences.js');
 
@@ -17,11 +26,64 @@ test('a snapshot lists tickets newest first; unread counts only comments from ot
   const state = seeded();
   assert.deepEqual(ids(state), ['4821', '4818', '4824']);
   const vpn = Model.visible(state)[0];
-  assert.equal(vpn.updates, 2, "Alex's own reply is never unread");
+  assert.equal(vpn.updates, 1, "Alex's reply answers Anna's comment before it; only her newer one is unread");
   assert.equal(vpn.sender, 'Anna');
   assert.equal(vpn.senderMine, false);
   assert.equal(vpn.history.length, 4);
-  assert.deepEqual(vpn.history.map(item => item.fresh), [true, false, true, false]);
+  assert.deepEqual(vpn.history.map(item => item.fresh), [true, false, false, false]);
+});
+
+// #4824 with Alex's reply (written in Zendesk) after Maria's comment.
+function answered() {
+  const list = Fixtures.tickets();
+  list[2].comments.unshift({ id: 48242, author: 'Alex', mine: true, public: true, created: Fixtures.BASE, body: 'On my way.' });
+  list[2].updated_at = '2026-11-06T09:41:00Z';
+  return list;
+}
+const vpnOf = (state, id) => Model.visible(state).find(t => t.id === id);
+
+test('a ticket I answered in Zendesk is read, though I never opened it here', () => {
+  const state = seeded(answered());
+  const ticket = vpnOf(state, '4824');
+  assert.equal(ticket.read, true);
+  assert.equal(ticket.updates, 0);
+  assert.deepEqual(ticket.history.map(item => item.fresh), [false, false], 'nothing before my reply is new when it opens');
+  // A later comment from Maria makes it unread again.
+  const list = answered();
+  list[2].comments.unshift({ id: 48243, author: 'Maria', mine: false, public: true, created: Fixtures.BASE + 60000, body: 'Thanks, it works.' });
+  list[2].updated_at = '2026-11-06T09:42:00Z';
+  Model.applySnapshot(state, list);
+  assert.equal(vpnOf(state, '4824').updates, 1);
+  assert.deepEqual(vpnOf(state, '4824').history.map(item => item.fresh), [true, false, false]);
+});
+
+test('a ticket whose comments have not come is unseen until it is marked read', () => {
+  const list = Fixtures.tickets();
+  delete list[2].comments;
+  list[2].deferred = true;
+  const state = seeded(list);
+  assert.deepEqual([vpnOf(state, '4824').unseen, vpnOf(state, '4824').read], [true, false]);
+  assert.equal(Model.markRead(state, '4824'), true);
+  assert.deepEqual([vpnOf(state, '4824').unseen, vpnOf(state, '4824').read], [false, true], 'a marker at revision 0 still counts');
+  assert.equal(Model.markUnread(state, '4824'), true);
+  assert.deepEqual([vpnOf(state, '4824').unseen, vpnOf(state, '4824').read], [true, false], 'Mark as unread drops its marker');
+});
+
+test('mark as unread after my own reply keeps the ticket unread until I reply again', () => {
+  const state = seeded(answered());
+  assert.equal(Model.markUnread(state, '4824'), true);
+  assert.equal(vpnOf(state, '4824').read, false);
+  assert.equal(vpnOf(state, '4824').updates, 1);
+  // The marker survives a save and a load with what it ignores.
+  state.read = Model.parseReadState(Model.serializeReadState(state));
+  Model.applySnapshot(state, answered());
+  assert.equal(vpnOf(state, '4824').read, false);
+  // A newer reply of mine answers it again.
+  const list = answered();
+  list[2].comments.unshift({ id: 48244, author: 'Alex', mine: true, public: true, created: Fixtures.BASE + 120000, body: 'Fixed.' });
+  list[2].updated_at = '2026-11-06T09:43:00Z';
+  Model.applySnapshot(state, list);
+  assert.equal(vpnOf(state, '4824').read, true);
 });
 
 test('marking read survives the next snapshot; a new reply from someone else unreads it', () => {
@@ -107,6 +169,61 @@ test('your tickets come first, then unassigned ones, then waiting ones; heads ma
   assert.deepEqual(Model.visible(unassigned).map(t => t.sectionHead), ['unassigned']);
 });
 
+test('the Wide overview counts the sections and lists what needs a reply, by priority, then unread, then the longest wait', () => {
+  const list = Fixtures.tickets().concat([
+    { id: '4807', subject: 'Teams calls drop', status: 'New', priority: 'Normal', assignee: 'Alex', mine: true,
+      group: 'Workplace', requester: 'Sofie', updated_at: '2026-11-02T08:00:00Z',
+      comments: [{ id: 48071, author: 'Sofie', mine: false, public: true, created: Date.parse('2026-11-02T08:00:00Z'), body: 'Calls drop' }] },
+    { id: '4802', subject: 'Shared mailbox', status: 'On-hold', priority: 'Normal', assignee: 'Alex', mine: true,
+      group: '', requester: 'Kari', updated_at: '2026-11-01T08:00:00Z',
+      comments: [{ id: 48021, author: 'Kari', mine: false, public: true, created: Date.parse('2026-11-01T08:00:00Z'), body: 'Missing' }] }]);
+  const state = seeded(list);
+  Model.markRead(state, '4818');
+  Model.markRead(state, '4802');
+  const view = Model.overview(Model.visible(state, { groupWaiting: true }));
+  assert.deepEqual([view.unread, view.mine, view.unassigned, view.waiting], [3, 2, 1, 2]);
+  // On-hold and Pending tickets wait on others, not on you; #4821 (High) has
+  // Anna's reply after Alex's; #4807 has waited longer than #4824.
+  assert.deepEqual(view.awaiting.map(item => item.id), ['4821', '4807', '4824']);
+  assert.deepEqual(plain(view.awaiting[2]), { id: '4824', subject: 'Meeting room display is blank', status: 'New', priority: 'Normal',
+    read: false, sender: 'Maria', requester: 'Maria', unassigned: true, received: Fixtures.BASE - 26 * 3600000,
+    body: 'The screen stays black when connecting the laptop. We have tried a second cable.' });
+  // A read ticket comes after the unread ones of its priority.
+  Model.markRead(state, '4807');
+  assert.deepEqual(Model.overview(Model.visible(state, { groupWaiting: true })).awaiting.map(item => item.id), ['4821', '4824', '4807']);
+  assert.deepEqual(plain(view.groups), [{ name: 'IT support', mine: 2, unassigned: 0 }, { name: '', mine: 1, unassigned: 0 },
+    { name: 'Facilities', mine: 0, unassigned: 1 }, { name: 'Workplace', mine: 1, unassigned: 0 }]);
+  // Your own reply last: nobody waits on you.
+  const replied = seeded([Object.assign(Fixtures.tickets()[0], { comments: Fixtures.tickets()[0].comments.slice(1) })]);
+  assert.deepEqual(Model.overview(Model.visible(replied)).awaiting, []);
+  assert.deepEqual(plain(Model.overview([])), { unread: 0, mine: 0, unassigned: 0, waiting: 0, awaiting: [], awaitingTotal: 0, awaitingMore: 0, awaitingAll: false, unknown: 0, groups: [], groupsMore: 0 });
+});
+
+test('the overview leaves out tickets whose comments have not come; group names are plain keys', () => {
+  const list = Fixtures.tickets();
+  // #4824's comments were deferred by the helper: who wrote last is unknown.
+  delete list[2].comments;
+  list[2].deferred = true;
+  list[0].group = 'constructor';
+  list[1].group = '__proto__';
+  const view = Model.overview(Model.visible(seeded(list)));
+  assert.deepEqual(view.awaiting.map(item => item.id), ['4821']);
+  assert.equal(view.unknown, 1, 'the deferred New ticket may be waiting');
+  assert.deepEqual(plain(view.groups), [{ name: '__proto__', mine: 1, unassigned: 0 }, { name: 'constructor', mine: 1, unassigned: 0 },
+    { name: 'Facilities', mine: 0, unassigned: 1 }]);
+  assert.equal(Object.prototype.mine, undefined);
+});
+
+test('the overview shows at most five waiting tickets and five groups, and counts the rest', () => {
+  const many = Array.from({ length: 7 }, (_, i) => ({ id: String(5000 + i), subject: 'Ticket ' + i, status: 'Open', priority: 'Normal',
+    assignee: '', unassigned: true, mine: false, group: 'Group ' + i, requester: 'Ola', updated_at: `2026-11-0${i + 1}T08:00:00Z`,
+    comments: [{ id: 50000 + i, author: 'Ola', mine: false, public: true, created: Date.parse(`2026-11-0${i + 1}T08:00:00Z`), body: 'Hi' }] }));
+  const view = Model.overview(Model.visible(seeded(many)));
+  assert.deepEqual(view.awaiting.map(item => item.id), ['5000', '5001', '5002', '5003', '5004']);
+  assert.deepEqual(view.groups.map(group => group.name), ['Group 0', 'Group 1', 'Group 2', 'Group 3', 'Group 4']);
+  assert.deepEqual([view.awaitingMore, view.groupsMore], [2, 2], 'what the lists leave out is counted');
+});
+
 test('the latest comment says whether it is your own; days count calendar days', () => {
   const list = Fixtures.tickets();
   list[0].comments = list[0].comments.slice(1);
@@ -117,15 +234,6 @@ test('the latest comment says whether it is your own; days count calendar days',
   assert.equal(Model.daysAgo(new Date(2026, 9, 30, 12).getTime(), now), 7);
   assert.equal(Model.daysAgo(new Date(2026, 10, 6, 9).getTime(), now), 0);
   assert.equal(Model.daysAgo(new Date(2026, 10, 7, 9).getTime(), now), -1);
-});
-
-test('on-hold tickets wait like pending ones', () => {
-  const list = Fixtures.tickets();
-  list[1].status = 'On-hold';
-  const state = seeded(list);
-  Model.markRead(state, '4818');
-  assert.deepEqual(ids(state, { groupWaiting: true }), ['4821', '4824', '4818']);
-  assert.equal(Model.visible(state, { groupWaiting: true })[2].section, 'waiting');
 });
 
 test('a ticket being read keeps its place until it is released', () => {
@@ -182,13 +290,28 @@ test('a read-state file over the limit keeps the most recently marked tickets', 
   assert.equal(kept['1002'], undefined, 'the least recently marked goes');
 });
 
-test('invalid replies are refused; text stays plain data', () => {
+test('a hostile or broken reply is refused whole, bounded and defaulted', () => {
   assert.throws(() => Model.applySnapshot(Model.empty(), 'nope'));
   assert.throws(() => Model.applySnapshot(Model.empty(), [{ id: '__proto__' }]));
-  const body = '<img src="https://example.invalid/tracker">\nSecond paragraph';
-  const list = Fixtures.tickets();
-  list[0].comments[0].body = body;
-  assert.equal(Model.visible(seeded(list))[0].body, body);
+  // One bad ticket refuses the whole reply: the previous inbox stays, and the
+  // valid new ticket before the bad one is not applied either.
+  const state = seeded();
+  assert.throws(() => Model.applySnapshot(state, [{ id: '5000' }, { id: '12a' }]));
+  assert.deepEqual(ids(state), ['4821', '4818', '4824']);
+  // Ticket ids have at most 15 digits.
+  assert.throws(() => Model.applySnapshot(Model.empty(), [{ id: '1'.repeat(16) }]));
+  assert.deepEqual(Object.keys(Model.applySnapshot(Model.empty(), [{ id: '1'.repeat(15) }]).tickets), ['1'.repeat(15)]);
+  // At most 200 tickets and 20 comments per ticket are kept.
+  const many = Array.from({ length: 201 }, (_, i) => ({ id: String(6000 + i) }));
+  assert.equal(Object.keys(Model.applySnapshot(Model.empty(), many).tickets).length, 200);
+  const c = (id, created) => ({ id, author: 'Ola', mine: false, public: true, created, body: 'Hi' });
+  const long = Model.ticketFrom({ id: '1', comments: Array.from({ length: 25 }, (_, i) => c(100 - i, 1)) });
+  assert.equal(long.history.length, 20);
+  // Comments with an id or time that is not a safe integer are dropped.
+  assert.deepEqual(Model.ticketFrom({ id: '2', comments: [c(1.5, 1), c(7, 'x'), c(2 ** 53, 1), c(9, 1)] }).history.map(h => h.revision), [9]);
+  // Missing fields get defaults; a missing subject stays empty (the views name it).
+  const bare = Model.ticketFrom({ id: '1', comments: [{ id: 1, created: 1 }] });
+  assert.deepEqual([bare.subject, bare.status, bare.priority, bare.sender], ['', 'Open', 'Normal', '?']);
 });
 
 test('text cut to its limit says so; a comment the helper clipped keeps its mark', () => {
@@ -244,9 +367,30 @@ test("the helper's truncated flags reach the inbox; anything else is not cut", (
 });
 
 test('ticket links use the configured account only', () => {
-  assert.equal(Model.host('ACME'), 'acme.zendesk.com');
-  assert.equal(Model.host('https://acme.zendesk.com/'), 'acme.zendesk.com');
-  assert.equal(Model.host('evil.com'), '');
+  // The helper normalizes the address the same way: native/src/oauth.rs
+  // addresses_normalize_to_the_zendesk_subdomain holds the same rows. If the
+  // two disagree, the read file and notifications name another host.
+  const hosts = [
+    ['ACME', 'acme.zendesk.com'],
+    ['https://acme.zendesk.com/', 'acme.zendesk.com'],
+    [' Acme ', 'acme.zendesk.com'],
+    ['ACME.zendesk.com', 'acme.zendesk.com'],
+    ['a'.repeat(63), 'a'.repeat(63) + '.zendesk.com'],
+    ['evil.com', ''],
+    ['acme.zendesk.com.evil.com', ''],
+    ['http://acme.zendesk.com', ''],
+    ['acme/x', ''],
+    ['a/b', ''],
+    ['ac me', ''],
+    ['acme.example.com', ''],
+    ['https://evil.com/x.zendesk.com', ''],
+    ['-acme', ''],
+    ['acme-', ''],
+    ['a'.repeat(64), ''],
+    ['zendesk.com', ''],
+    ['', ''],
+  ];
+  for (const [input, expected] of hosts) assert.equal(Model.host(input), expected, JSON.stringify(input));
   assert.equal(Model.ticketUrl('acme', '4821'), 'https://acme.zendesk.com/agent/tickets/4821');
   assert.equal(Model.ticketUrl('acme', '1/../x'), '');
   assert.equal(Model.ticketUrl('', '1'), '');
@@ -382,58 +526,36 @@ test('a notification button reads up to the comment it showed, never back', () =
   assert.equal(Model.markReadUpTo(state, '4818', 1.5), false);
 });
 
-test('notification text is escaped markup on one line', () => {
+test('notification text and summary fold to one line, cap without splitting surrogates, and escape only body markup', () => {
   assert.equal(Model.notificationText('Tom & <b>Jerry</b>\n\nhi', 100), 'Tom &amp; &lt;b&gt;Jerry&lt;/b&gt; hi');
   assert.equal(Model.notificationText('abcdefghij', 6), 'abcde…');
   assert.equal(Model.notificationText(null, 6), '');
+  // Surrogate pair right at the cut boundary: must never leave a lone high surrogate.
+  const cutEmoji = Model.notificationText('abcd😀ef', 6);
+  assert.equal(cutEmoji, 'abcd😀…');
+  assert.doesNotMatch(cutEmoji, /[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+  assert.equal(Model.notificationText('abcd😀ef', 5), 'abcd…');
+  assert.equal(Model.notificationSummary('Line 1\n\nLine 2 & <tag>', 120), 'Line 1 Line 2 & <tag>');
+  assert.equal(Model.notificationSummary('   \n\t  ', 120), '');
+  assert.equal(Model.notificationSummary('abcd😀ef', 5), 'abcd…');
 });
 
-test('schedule: overnight ranges carry into the next day; off means always within', () => {
-  const week = ['', '', '', '', '', '', ''];
-  week[0] = '22:00-02:00'; // Monday night into Tuesday
-  assert.equal(Schedule.withinWeek(new Date(2026, 10, 2, 23), true, week), true);
-  assert.equal(Schedule.withinWeek(new Date(2026, 10, 3, 1), true, week), true);
-  assert.equal(Schedule.withinWeek(new Date(2026, 10, 3, 2), true, week), false);
-  assert.equal(Schedule.withinWeek(new Date(2026, 10, 3, 2), false, week), true);
-  assert.equal(Schedule.withinWeek(new Date(2026, 10, 4, 12), true, ['', '', '00:00-24:00', '', '', '', '']), true);
-});
-
-test('settings schema: defaults keep today\'s behaviour and match the manifest', () => {
+test('the settings schema agrees with the manifest; its patterns refuse bad values', () => {
   const manifest = require('../manifest.json');
+  const pick = f => ({ key: f.key, type: f.type, defaultValue: f.defaultValue, options: f.options, min: f.min, max: f.max, step: f.step });
+  assert.deepEqual(plain(manifest.barWidget.schema.map(pick)), plain(Schema.fields.map(pick)));
   const defaults = Object.fromEntries(Schema.fields.map(field => [field.key, field.defaultValue]));
   assert.deepEqual(defaults, manifest.barWidget.defaults);
-  assert.deepEqual(manifest.barWidget.schema.map(field => field.key), Schema.fields.map(field => field.key));
-  assert.equal(Schema.fields.find(field => field.key === 'scheduleOutsideMode').defaultValue, 'mute');
-  for (const value of ['', '08:00-16:00', '22:00-02:00', '00:00-24:00']) assert.match(value, new RegExp(Schema.schedulePattern));
-  for (const value of ['8:00-16:00', '24:00-01:00', '08:00']) assert.doesNotMatch(value, new RegExp(Schema.schedulePattern));
-});
-
-test('schedule: snoozing and resuming override the schedule until the next day', () => {
-  const at = (day, hour, minute) => new Date(2026, 10, day, hour, minute || 0);
-  const week = ['08:00-16:00', '22:00-06:00', '', '', '', '', '']; // Monday, Tuesday night
-  // Within the hours: a snooze lasts until they end, then the schedule rules again.
-  const snooze = Schedule.toggled(at(2, 10), true, week, null);
-  assert.deepEqual(plain(snooze), { on: false, until: at(2, 16).getTime() });
-  assert.equal(Schedule.effective(at(2, 15, 59), true, week, snooze), false);
-  assert.equal(Schedule.effective(at(3, 8), true, week, snooze), false);
-  // Pressing again goes back to the schedule: no override.
-  assert.equal(Schedule.toggled(at(2, 11), true, week, snooze), null);
-  // Outside the hours: resuming lasts until midnight...
-  const evening = Schedule.toggled(at(2, 19), true, week, null);
-  assert.deepEqual(plain(evening), { on: true, until: at(3, 0).getTime() });
-  assert.equal(Schedule.effective(at(2, 23, 59), true, week, evening), true);
-  assert.equal(Schedule.effective(at(3, 0), true, week, evening), false);
-  // ...or until the schedule starts, if that is sooner.
-  assert.deepEqual(plain(Schedule.toggled(at(2, 6), true, week, null)), { on: true, until: at(2, 8).getTime() });
-  // An overnight range: the snooze runs on past midnight to its end.
-  assert.deepEqual(plain(Schedule.toggled(at(3, 23), true, week, null)), { on: false, until: at(4, 6).getTime() });
-  // No schedule: snoozed until midnight.
-  assert.deepEqual(plain(Schedule.toggled(at(4, 12), false, [], null)), { on: false, until: at(5, 0).getTime() });
-  // The state file: expired or malformed overrides are dropped.
-  const text = Schedule.serializeOverride(snooze);
-  assert.deepEqual(plain(Schedule.parseOverride(text, at(2, 12).getTime())), plain(snooze));
-  assert.equal(Schedule.parseOverride(text, at(2, 16).getTime()), null);
-  assert.equal(Schedule.parseOverride('{"version":1,"override":{"on":"no","until":1}}', 0), null);
-  assert.equal(Schedule.parseOverride('not json', 0), null);
-  assert.equal(Schedule.serializeOverride(null), '{"version":1,"override":null}\n');
+  const pattern = key => new RegExp(Schema.fields.find(field => field.key === key).pattern);
+  const rows = [
+    [new RegExp(Schema.schedulePattern), ['', '08:00-16:00', '22:00-02:00', '00:00-24:00'], ['8:00-16:00', '24:00-01:00', '08:00']],
+    [new RegExp(Schema.addressPattern), ['', 'acme', 'ACME.zendesk.com', 'https://acme.zendesk.com/'],
+      ['evil.com', 'acme.zendesk.com.evil', 'http://acme', '-acme', 'acme x']],
+    [pattern('oauthClientId'), ['', 'foamy-test', 'a.b_c', '_foamy.1'], ['a b', 'x'.repeat(129), '-x', '--help', '--unlock']],
+    [pattern('oauthPort'), ['', '47823'], ['80a', '123456']],
+  ];
+  for (const [re, accepted, refused] of rows) {
+    for (const value of accepted) assert.match(value, re);
+    for (const value of refused) assert.doesNotMatch(value, re);
+  }
 });
