@@ -629,7 +629,8 @@ QtObject {
   // next fetch (same path) doesn't load it again and wipe them.
   property bool readUnusable: false
   property var waitingSnapshot: null
-  property var readSaveGenerations: []
+  // FileView drains a writer before changing paths and skips unchanged text without a signal.
+  property int readWriteGeneration: -1
   function readLoaded(text) {
     state.read = Model.parseReadState(text)
     readReady = true
@@ -641,15 +642,11 @@ QtObject {
       sync()
   }
   function writeReadState(forGeneration) {
-    readSaveGenerations = readSaveGenerations.concat([forGeneration])
+    readWriteGeneration = forGeneration
     readFile.setText(Model.serializeReadState(state))
   }
   function finishReadSave(ok) {
-    if (readSaveGenerations.length === 0)
-      return
-    let savedGeneration = readSaveGenerations[0]
-    readSaveGenerations = readSaveGenerations.slice(1)
-    if (savedGeneration === generation)
+    if (readWriteGeneration === generation)
       readSaveFailed = !ok
   }
   function saveRead() {

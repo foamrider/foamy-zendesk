@@ -485,12 +485,25 @@ ShellRoot {
           store.readFile.saveFailed(0)
           check(!shell.sawTransientSaveFailure && !store.readSaveFailed,
                 "previous account save failure never sets readSaveFailed on new account (transient=" + shell.sawTransientSaveFailure + ", now=" + store.readSaveFailed + ")")
-          if (shell.failures.length > 0) {
-            console.log("FOAMY FAIL " + shell.failures.join(" ;; "))
-          } else {
-            console.log("FOAMY DONE lifecycle regressions passed")
-          }
-          Qt.quit()
+          // Repeated unchanged saves on this account must not hide the next account's write error.
+          store.saveTimer.stop()
+          store.writeReadState(store.generation)
+          store.writeReadState(store.generation)
+          store.writeReadState(store.generation)
+          account.address = "roacct"
+          wait.waitFor(function() { return store.loaded && store.readReady && store.host === "roacct.zendesk.com" }, 5000, function(ready) {
+            check(ready, "read-only account loaded again")
+            store.markRead("101")
+            wait.waitFor(function() { return store.readSaveFailed }, 3000, function(failed) {
+              check(failed && store.saveError !== "", "current account shows its failed marker save after unchanged writes")
+              if (shell.failures.length > 0) {
+                console.log("FOAMY FAIL " + shell.failures.join(" ;; "))
+              } else {
+                console.log("FOAMY DONE lifecycle regressions passed")
+              }
+              Qt.quit()
+            })
+          })
         })
       })
       break
