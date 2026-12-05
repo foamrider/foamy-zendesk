@@ -121,6 +121,10 @@ QtObject {
 
   property Connections reflected: Connections {
     target: editor.queue
+    function onSuperseded(section: string) {
+      if (editor.awaiting && section === editor.section)
+        editor.stale()
+    }
     function onOutstandingChanged() {
       editor.checkReflection()
     }

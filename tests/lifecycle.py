@@ -160,6 +160,13 @@ ShellRoot {
   }
   MockBar {
     id: bar
+    shell: QtObject {
+      property var barConfig: ({layout: {right: [Object.assign({id: "foamy.zendesk"}, panel.settings)]}})
+      function updateEntryInline(id, settings) {
+        bar.saved = bar.saved.concat([{id: id, settings: settings}])
+        return true
+      }
+    }
     onSavedChanged: if (saved.length) panel.settings = saved[saved.length - 1].settings
   }
   Component.onCompleted: {

@@ -83,7 +83,7 @@ QtObject {
     return queue
   }
   function leaveEntry(queue, panel) {
-    queue.removePanel(panel)
+    queue.panels = queue.panels.filter(other => other !== panel)
     if (!queue.panels.length) {
       if (editor.queue === queue) {
         if (editor.awaiting)
@@ -98,9 +98,9 @@ QtObject {
 
   readonly property ZendeskPreferences preferences: settingsLeader ? settingsLeader.entryPreferences : null
   readonly property var connection: {
-    if (preferences && (preferences.outstanding.connection || preferences.handoff))
+    const raw = preferences ? preferences.confirmedConnection : ({})
+    if (!raw)
       return null
-    const raw = preferences ? preferences.reflected : ({})
     return {
       address: Prefs.value(Schema.fields, raw, "zendeskAddress"),
       clientId: Prefs.value(Schema.fields, raw, "oauthClientId"),
@@ -109,7 +109,7 @@ QtObject {
   }
   onConnectionChanged: if (connection)
     configure(connection)
-  readonly property bool signInBlocked: (editor.editingConnection && editor.queue !== null) || !!(preferences && (preferences.outstanding.connection || preferences.handoff))
+  readonly property bool signInBlocked: (editor.editingConnection && editor.queue !== null) || !!(preferences && !preferences.confirmedConnection)
   readonly property SettingsEditor editor: SettingsEditor {
     connectionEditable: !account.signedIn && account.state !== "waiting" && !account.busy
     authRevision: account.stateChanges + account.configurations + account.signOuts

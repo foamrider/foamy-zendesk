@@ -52,10 +52,14 @@ ShellRoot {
   readonly property var retried: Object.assign({}, desired, {oauthPort: old.oauthPort})
   readonly property var a: first.item
   readonly property var b: second.item
+  readonly property var prior: ({zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"})
+  // The host publishes one layout for this entry. Each monitor can receive its copy later.
+  property var stored: old
   property var latest: old
   property int writes: 0
   property bool reflectRetry: false
   function accepted(entry) {
+    stored = entry
     latest = entry
     writes++
     if (reflectRetry) {
@@ -64,8 +68,20 @@ ShellRoot {
       b.settings = entry
     }
   }
-  MockBar { id: barA; onSavedChanged: if (saved.length) shell.accepted(saved[saved.length - 1].settings) }
-  MockBar { id: barB; onSavedChanged: if (saved.length) shell.accepted(saved[saved.length - 1].settings) }
+  PluginShellApi {
+    id: entryApi
+    pluginId: "foamy.zendesk"
+    barConfig: ({layout: {left: [{id:"another.widget", future: -1}], tray: [Object.assign({id: pluginId}, shell.stored)]}})
+    _updateSettings: (id, values) => {
+      if (id !== pluginId || Quickshell.env("REFLECTION_CASE") === "reject" && !shell.writes && !shell.allowRetry)
+        return false
+      shell.accepted(values)
+      return true
+    }
+  }
+  property bool allowRetry: false
+  MockBar { id: barA; shell: entryApi }
+  MockBar { id: barB; shell: entryApi }
   FloatingWindow {
     implicitWidth: 1600; implicitHeight: 1000
     ScreenSim {}
@@ -102,6 +118,11 @@ ShellRoot {
     a.prefs.reflectTimeoutMs = 200
     b.prefs.reflectTimeoutMs = 200
     switch (Quickshell.env("REFLECTION_CASE")) {
+    case "double-save": case "pending-second": case "writer-newer":
+      edit(a, "connection", prior, writerHandoff); break
+    case "depart-then-newer": edit(a, "connection", prior, departThenNewer); break
+    case "superseded": edit(a, "connection", prior, supersedePending); break
+    case "reject": rejectEdit(); break
     case "host-first": newerHost(); break
     case "after-confirm": case "newer-survivor": edit(a, "connection", {zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"}, () => {
       a.settings = latest
@@ -135,8 +156,77 @@ ShellRoot {
     default: edit(a, "connection", desired, ordinary)
     }
   }
+  function writerHandoff() {
+    a.settings = latest
+    const mode = Quickshell.env("REFLECTION_CASE")
+    until(() => !editor.busy && !account.busy, () => {
+      if (mode === "writer-newer") {
+        stored = Object.assign({}, stored, desired)
+        a.settings = stored
+        until(() => account.address === desired.zendeskAddress && !account.busy, takeOver, "writer saw external settings")
+      } else {
+        edit(a, "connection", desired, () => {
+          if (mode === "pending-second") takeOver()
+          else {
+            a.settings = latest
+            until(() => !editor.busy && !account.busy, takeOver, "writer confirmed its second save")
+          }
+        })
+      }
+    }, "writer confirmed its first save")
+  }
+  function takeOver() {
+    stored = Object.assign({}, stored, {future: 73})
+    b.settings = Object.assign({}, old, prior)
+    first.active = false
+    until(() => b.prefs.bar === barB, () => {
+      check(!page(b).settingsPage.connectionReady, "an old delivery enabled OAuth on the survivor")
+      account.signIn()
+      page(b).saveRequested("hideRead", true)
+      check(same(latest, desired) && latest.future === 73 && latest.hideRead, "survivor wrote an older entry")
+      b.settings = stored
+      until(() => !editor.busy && !account.busy && page(b).settingsPage.connectionReady, () => {
+        account.signIn()
+        until(() => !account.busy, done, "survivor used the latest connection")
+      }, "survivor received the current entry")
+    }, "survivor became the writer")
+  }
+  function departThenNewer() {
+    a.settings = latest
+    until(() => !editor.busy && !account.busy, () => {
+      first.active = false
+      until(() => b.prefs.bar === barB, newerHost, "writer left before the external change")
+    }, "writer confirmed before leaving")
+  }
+  function supersedePending() {
+    second.active = false
+    stored = Object.assign({}, old, desired, {future: 73})
+    a.settings = stored
+    until(() => !editor.busy && !account.busy && page(a).settingsPage.connectionReady, () => {
+      page(a).saveRequested("hideRead", true)
+      check(same(latest, desired) && latest.future === 73, "unconfirmed edit overwrote external replacement")
+      account.signIn()
+      until(() => !account.busy, done, "single writer used the external connection")
+    }, "external settings superseded the outstanding connection")
+  }
+  function rejectEdit() {
+    draft.setText(JSON.stringify(prior))
+    editor.open("connection", a.prefs)
+    until(() => !editor.busy && !!editor.error, () => {
+      check(!writes && page(a).settingsPage.connectionReady, "refused save changed the account")
+      allowRetry = true
+      edit(a, "connection", desired, () => {
+        a.settings = latest
+        until(() => !editor.busy && !account.busy && page(a).settingsPage.connectionReady, () => {
+          account.signIn()
+          until(() => !account.busy, done, "accepted retry allowed OAuth")
+        }, "writer confirmed the retry")
+      })
+    }, "host refusal reached the editor")
+  }
   function newerHost() {
-    b.settings = Object.assign({}, old, desired, {future: 73})
+    stored = Object.assign({}, old, desired, {future: 73})
+    b.settings = stored
     first.active = false
     until(() => b.prefs.bar === barB && !account.busy, () => {
       page(b).saveRequested("hideRead", true)
@@ -148,6 +238,7 @@ ShellRoot {
   function handoff() {
     a.settings = latest
     until(() => !editor.busy && !account.busy && account.address === desired.zendeskAddress, () => {
+      stored = Object.assign({}, stored, {future: 73, notify: "all"})
       b.settings = Object.assign({}, old, {future: 73, notify: "all"})
       // Request login behind an in-flight status check before the writer leaves.
       account.check()
@@ -182,6 +273,7 @@ ShellRoot {
       first.active = false
       second.active = false
       until(() => !account.settingsLeader, () => {
+        stored = old
         first.active = true
         check(page(a).settingsPage.connectionReady, "the retired draft still blocked replacement OAuth")
         release.setText("submit")
@@ -250,7 +342,8 @@ ShellRoot {
     })
   }
   function invalidPort(port) {
-    a.settings = Object.assign({}, latest, {oauthPort: port}); b.settings = a.settings
+    stored = Object.assign({}, latest, {oauthPort: port})
+    a.settings = stored; b.settings = stored
     const view = page(a)
     const section = find(view, "zendeskSection")
     const hint = find(view, "redirectHint")
@@ -287,6 +380,12 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     for scenario, expected_login, allowed in (
         ("immediate", [list(new) + ["--port", "48991"]], {old, new}),
         ("delayed", [list(new) + ["--port", "48991"]], {old, new}),
+        ("double-save", [list(new) + ["--port", "48002"]], {old, prior, new}),
+        ("pending-second", [list(new) + ["--port", "48002"]], {old, prior, new}),
+        ("writer-newer", [list(new) + ["--port", "48002"]], {old, prior, new}),
+        ("depart-then-newer", [list(new) + ["--port", "48002"]], {old, prior, new}),
+        ("superseded", [list(new) + ["--port", "48002"]], {old, new}),
+        ("reject", [list(new) + ["--port", "48002"]], {old, new}),
         ("host-first", [list(new) + ["--port", "48002"]], {old, new}),
         ("after-confirm", [list(new) + ["--port", "48002"]], {old, new, prior}),
         ("newer-survivor", [list(new) + ["--port", "48002"]], {old, new, prior}),
@@ -298,6 +397,7 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
         ("port", [], {old}),
     ):
         run = harness.Run(harness.test_host(), SHELL, plugin=staged, fakebin={"reflection-helper": HELPER})
+        shutil.copyfile(run.host / "services/PluginShellApi.qml", run.root / "PluginShellApi.qml")
         run.env["REFLECTION_CASE"] = scenario
         try:
             run.run(timeout=20)
@@ -311,6 +411,9 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
             observed = {tuple(args[1:5]) for args in calls}
             # The original account must never be checked again after the first confirmation.
             rolled_back = scenario == "handoff" and any(tuple(args[1:5]) == old for args in calls[1:])
+            if scenario in ("double-save", "writer-newer"):
+                addresses = [tuple(args[1:5]) for args in calls]
+                rolled_back = new in addresses and any(pair != new for pair in addresses[addresses.index(new) :])
             if not run.ok or logins != expected_login or observed != allowed or rolled_back or run.host_commands():
                 print(f"{scenario}: {run.log}\nObserved synthetic helper calls: {calls}", file=sys.stderr)
                 failed = True
