@@ -4,19 +4,29 @@ import qs.Commons
 import qs.Commons as Commons
 import qs.Ui as Ui
 import "kit"
-import "Preferences.js" as Schema
 import "Model.js" as Model
 import "kit/FoamySchedule.js" as Schedule
 
 // One bar instance (4.5 draws one per monitor). The inbox lives in the
-// TicketStore singleton; every instance pushes the saved settings into it
-// and owns the IPC target. Any instance can save settings.
+// TicketStore singleton. Every instance shares the settings queue
+// and can save settings. The leader owns the IPC target.
 Ui.Panel {
   id: root
   ipcTarget: "foamy.zendesk"
   manageIpc: false
   readonly property alias popup: popup
-  readonly property alias prefs: prefs
+  property ZendeskPreferences entryQueue: null
+  readonly property ZendeskPreferences prefs: entryQueue || localPrefs
+  function joinEntry() {
+    if (entryQueue && entryQueue.moduleName === moduleName)
+      return
+    if (entryQueue)
+      ZendeskAccount.leaveEntry(entryQueue, root)
+    entryQueue = moduleName ? ZendeskAccount.joinEntry(root) : null
+  }
+  onModuleNameChanged: joinEntry()
+  Component.onDestruction: if (entryQueue)
+    ZendeskAccount.leaveEntry(entryQueue, root)
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
   // Outside the schedule the widget dims, or hides unless its popup is open.
@@ -30,22 +40,23 @@ Ui.Panel {
   readonly property int wideWidth: Style.space(880)
   readonly property bool wide: prefs.value("panelWidth") === "wide" && root.popup.fittedContentWidth(wideWidth) >= wideWidth
 
-  FoamyPrefsQueue {
-    id: prefs
+  ZendeskPreferences {
+    id: localPrefs
     bar: root.bar
     moduleName: root.moduleName
-    fields: Schema.fields
-    settings: root.settings
+    hostSettings: root.settings
   }
   // Demand: this popup is open, so the store holds back notifications.
   FoamyMember {
     id: member
+    readonly property alias entryPreferences: root.prefs
     scope: "zendesk"
     demanding: root.opened
   }
-  // Whichever instance saves pushes at once, before the host reflects the value
-  // back; every instance then pushes the same reflected settings.
+  // Only the elected panel updates the shared inbox.
   function pushSettings() {
+    if (!member.isLeader)
+      return
     TicketStore.hideRead = prefs.value("hideRead")
     TicketStore.unreadFirst = prefs.value("unreadFirst")
     TicketStore.groupWaiting = prefs.value("groupWaiting")
@@ -53,19 +64,17 @@ Ui.Panel {
     TicketStore.scheduleEnabled = prefs.value("scheduleEnabled")
     TicketStore.week = Schedule.week(prefs.effectiveSettings || ({}))
     TicketStore.refreshSeconds = prefs.value("refreshSeconds")
-    ZendeskAccount.configure({
-      address: String(prefs.value("zendeskAddress")).trim(),
-      clientId: String(prefs.value("oauthClientId")).trim(),
-      port: Number(prefs.value("oauthPort")) || Schema.defaultPort
-    })
   }
   Connections {
-    target: prefs
+    target: root.prefs
     function onEffectiveSettingsChanged() {
       root.pushSettings()
     }
   }
-  Component.onCompleted: pushSettings()
+  Component.onCompleted: {
+    joinEntry()
+    pushSettings()
+  }
 
   function openSettings() {
     root.open()
@@ -317,19 +326,20 @@ Ui.Panel {
       InboxView {
         active: root.opened
         wide: root.wide
-        preferences: prefs.effectiveSettings
-        prefsQueue: prefs
-        saving: prefs.busy
-        settingsError: prefs.error !== "" ? FoamyI18n.t(prefs.error) : ""
-        retryable: prefs.canRetry
+        preferences: root.prefs.effectiveSettings
+        prefsQueue: root.prefs
+        saving: root.prefs.busy || root.prefs.publicationDeadline.running
+        settingsError: root.prefs.error !== "" ? FoamyI18n.t(root.prefs.error) : ""
+        retryable: root.prefs.canRetry
         onCloseView: root.close()
         onSwitchPanel: function (direction) {
           root.switchPanel(direction)
         }
         onSaveRequested: function (key, value) {
-          prefs.save(key, value)
+          root.prefs.saveSetting(key, value)
         }
-        onRetryRequested: prefs.retry()
+        onRetryRequested: if (root.prefs.lastFailed)
+          root.prefs.saveSetting(root.prefs.lastFailed.key, root.prefs.lastFailed.value)
       }
     }
   }

@@ -3,6 +3,8 @@ import QtQuick
 import Quickshell.Io
 import "kit"
 import "kit/FoamyNative.js" as FoamyNative
+import "kit/FoamyPrefs.js" as Prefs
+import "Preferences.js" as Schema
 
 // The Zendesk sign-in, shared by every bar instance. foamy-zendesk-helper
 // does the OAuth work (PKCE, public client) and keeps the tokens in the
@@ -14,11 +16,11 @@ QtObject {
   readonly property string helper: "foamy-zendesk-helper"
   property string timeoutCommand: "timeout"
 
-  // Pushed by the panels from the saved settings.
+  // The connection confirmed by the host.
   property string address: ""
   property string clientId: ""
   property int port: 0
-  readonly property bool configured: address !== "" && clientId !== "" && port > 0
+  readonly property bool configured: address !== "" && clientId !== "" && port >= 1024 && port <= 65535
 
   // not_configured, checking, signed_out, waiting (for the browser),
   // signed_in, expired, error, unavailable (no helper for this CPU).
@@ -57,6 +59,61 @@ QtObject {
   // The helper's argv (after the timeout); tests replace it.
   property var helperCommand: function (args) {
     return FoamyNative.command(account.pluginDir, account.helper, args)
+  }
+
+  // Recheck the connection editor even if authentication changed and changed back.
+  property int stateChanges: 0
+  onStateChanged: stateChanges++
+  readonly property var settingsLeader: FoamyShared.leader("zendesk")
+  // An entry owns its write queue until its last panel leaves. A later entry
+  // with the same name receives a new queue, including a new editor identity.
+  property var entryQueues: []
+  property Component queueComponent: Component {
+    ZendeskPreferences {}
+  }
+  function joinEntry(panel) {
+    let queue = entryQueues.find(item => item.moduleName === panel.moduleName)
+    if (!queue) {
+      queue = queueComponent.createObject(account, {
+        moduleName: panel.moduleName
+      })
+      entryQueues = entryQueues.concat([queue])
+    }
+    queue.panels = queue.panels.concat([panel])
+    return queue
+  }
+  function leaveEntry(queue, panel) {
+    queue.panels = queue.panels.filter(other => other !== panel)
+    if (!queue.panels.length) {
+      queue.finishPublication(false)
+      if (editor.queue === queue) {
+        if (editor.awaiting)
+          editor.stale()
+        editor.queue = null
+      }
+      entryQueues = entryQueues.filter(item => item !== queue)
+      queue.moduleName = ""
+      queue.destroy()
+    }
+  }
+
+  readonly property ZendeskPreferences preferences: settingsLeader ? settingsLeader.entryPreferences : null
+  readonly property var connection: {
+    const raw = preferences ? preferences.confirmedConnection : ({})
+    if (!raw)
+      return null
+    return {
+      address: Prefs.value(Schema.fields, raw, "zendeskAddress"),
+      clientId: Prefs.value(Schema.fields, raw, "oauthClientId"),
+      port: Schema.redirectPort(raw.oauthPort)
+    }
+  }
+  onConnectionChanged: if (connection)
+    configure(connection)
+  readonly property bool signInBlocked: (editor.editingConnection && editor.queue !== null) || !!(preferences && !preferences.confirmedConnection)
+  readonly property SettingsEditor editor: SettingsEditor {
+    connectionEditable: !account.signedIn && account.state !== "waiting" && !account.busy
+    authRevision: account.stateChanges + account.configurations + account.signOuts
   }
 
   function configure(next) {
@@ -120,9 +177,9 @@ QtObject {
     start(loginProcess, "auth-login", ["--port", String(port)], "600s")
   }
   function signIn() {
-    if (!configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
+    if (signInBlocked || !configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
       return
-    // Saving connection settings and clicking Sign in can share a single event.
+    // The host can reflect the new connection before its deferred status check.
     if (state === "not_configured")
       check()
     beforeLoginState = state
@@ -225,7 +282,10 @@ QtObject {
       return
     if (signInPending) {
       signInPending = false
-      if (configured && state !== "unavailable") {
+      if (signInBlocked) {
+        state = beforeLoginState
+        error = beforeLoginError
+      } else if (configured && state !== "unavailable") {
         if (beforeLoginState === "not_configured") {
           // The previous account's process settled before this account could be checked.
           state = "not_configured"

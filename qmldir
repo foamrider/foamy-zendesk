@@ -7,3 +7,5 @@ singleton ZendeskAccount 1.0 ZendeskAccount.qml
 StatusLabel 1.0 StatusLabel.qml
 TicketPane 1.0 TicketPane.qml
 TicketOverview 1.0 TicketOverview.qml
+SettingsEditor 1.0 SettingsEditor.qml
+ZendeskPreferences 1.0 ZendeskPreferences.qml
