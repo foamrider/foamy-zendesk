@@ -280,7 +280,7 @@ ShellRoot {
       view.moveRequested(0, 1)
       var openSettingsBtn = find(view, "openSettings")
       check(openSettingsBtn.visible && openSettingsBtn.hasCursor, "emptyState openSettings button receives cursor stop")
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(view.editingSettings === true, "Enter on emptyState openSettings opens settings")
       view.editingSettings = false
 
@@ -291,7 +291,7 @@ ShellRoot {
       var emptyActionBtn = find(view, "emptyAction")
       check(emptyActionBtn.visible && emptyActionBtn.hasCursor, "emptyState Cancel button receives cursor stop")
       // 3b & 4b: Enter on Cancel resets waiting even when !loginProcess.running.
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(account.state === "signed_out", "cancelSignIn resets waiting when !loginProcess.running (got " + account.state + ")")
       Qt.callLater(nextStep)
       break
