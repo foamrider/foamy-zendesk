@@ -130,10 +130,10 @@ Settings (in the ⋯ menu, `s`, or right-click the bar icon), in this order:
   Zendesk can't push to the desktop (its webhooks need a public server and
   an admin), so a notification comes with the next check: up to **Refresh
   every** late, plus however far Zendesk's search lags.
-- **Edit schedule** opens a separate settings window. Choose whether to use
-  a weekly schedule, the hours for each day, and whether the widget dims or
-  hides outside those hours. Times are local. Overnight ranges carry into
-  the next day. Outside scheduled hours, background fetching pauses. The
+- Turn on **Use a weekly schedule** in Settings and choose **Dim** or **Hide**
+  under **Outside the schedule**. **Edit schedule** opens a separate window
+  where you can set the hours for all seven days. Times are local. Overnight
+  ranges carry into the next day. Outside scheduled hours, background fetching pauses. The
   bar icon dims without its count or hides until the popup opens. Opening the popup still
   refreshes the inbox, and **Refresh** works; the footer's refresh icon spins
   while it loads.
