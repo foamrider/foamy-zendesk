@@ -488,6 +488,8 @@ ShellRoot {
     until(() => !account.busy, schedule, "confirmed sign-in settled")
   }
   function schedule() {
+    const warning = "No working hours are set. Add hours in Edit schedule to avoid pausing Zendesk all week."
+    check(find(page(a), "scheduleEnabled").description === warning, "empty weekly schedule explains the all-week pause")
     edit(b, "schedule", { scheduleEnabled: true, scheduleMonday: "08:00-16:00" }, () => {
       page(a).saveRequested("panelWidth", "standard")
       check(latest.scheduleEnabled && latest.scheduleMonday === "08:00-16:00", "ordinary save erased the schedule")
@@ -499,6 +501,7 @@ ShellRoot {
               "an unconfirmed GTK switch must not block an independent mode edit")
         a.settings = latest; b.settings = latest
         check(toggle.enabled && toggle.checked, "confirmation releases the inline schedule switch")
+        check(toggle.description !== warning, "setting Monday hours removes the all-week warning")
         check(!editor.error, "late schedule reflection clears its timeout"); invalidPort("65536")
       }, "schedule timeout")
     })

@@ -1219,7 +1219,7 @@ PanelKeyCatcher {
         objectName: "scheduleEnabled"
         width: parent.width
         label: FoamyI18n.t("Use a weekly schedule")
-        description: FoamyI18n.t("Dim or hide Zendesk outside your working hours.")
+        description: Schema.dayKeys.some(key => root.pref(key)) ? FoamyI18n.t("Dim or hide Zendesk outside your working hours.") : FoamyI18n.t("No working hours are set. Add hours in Edit schedule to avoid pausing Zendesk all week.")
         checked: root.pref("scheduleEnabled")
         enabled: !root.saving && scheduleSection.unconfirmed?.scheduleEnabled === undefined
         onClicked: root.saveRequested("scheduleEnabled", !checked)

@@ -43,6 +43,7 @@
   "More information": "Mer informasjon",
   "More options": "Flere valg",
   "New": "Ny",
+  "No working hours are set. Add hours in Edit schedule to avoid pausing Zendesk all week.": "Ingen arbeidstid er angitt. Legg til arbeidstid i Rediger tidsplan for å unngå at Zendesk settes på pause hele uken.",
   "No home directory for the read state.": "Fant ingen hjemmemappe for lesestatusen.",
   "No keyring is available to store the Zendesk sign-in (%1).": "Ingen nøkkelring er tilgjengelig for å lagre Zendesk-påloggingen (%1).",
   "No keyring is available to store the Zendesk sign-in.": "Ingen nøkkelring er tilgjengelig for å lagre Zendesk-påloggingen.",

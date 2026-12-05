@@ -43,6 +43,7 @@
   "More information": "More information",
   "More options": "More options",
   "New": "New",
+  "No working hours are set. Add hours in Edit schedule to avoid pausing Zendesk all week.": "No working hours are set. Add hours in Edit schedule to avoid pausing Zendesk all week.",
   "No home directory for the read state.": "No home directory for the read state.",
   "No keyring is available to store the Zendesk sign-in (%1).": "No keyring is available to store the Zendesk sign-in (%1).",
   "No keyring is available to store the Zendesk sign-in.": "No keyring is available to store the Zendesk sign-in.",
