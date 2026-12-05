@@ -1,6 +1,6 @@
 {
   "A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.": "En Zendesk-administrator oppretter OAuth-klienten én gang, i Admin Center › Apper og integrasjoner › API-er › OAuth-klienter: type Offentlig, omdirigerings-URL %1, lesetilgang. Skriv inn den unike identifikatoren som OAuth-klient-ID.",
-  "A Zendesk sign-in is already waiting in the browser.": "En Zendesk-pålogging venter allerede i nettleseren.",
+  "A Zendesk sign-in or sign-out is in progress. Try again.": "Pålogging eller avlogging i Zendesk pågår. Prøv igjen.",
   "All caught up": "Ingenting nytt",
   "All read": "Alt er lest",
   "Another Zendesk request is renewing the sign-in.": "En annen Zendesk-forespørsel fornyer påloggingen.",
@@ -282,5 +282,7 @@
   "Edit schedule": "Rediger tidsplan",
   "Open Edit connection to enter your Zendesk address and OAuth client ID.": "Velg Rediger tilkobling for å angi Zendesk-adressen og OAuth-klient-ID-en.",
   "Couldn't open or read the settings editor.": "Kunne ikke åpne eller lese innstillingsvinduet.",
-  "Settings changed while the editor was open. Open it again.": "Innstillingene ble endret mens vinduet var åpent. Åpne det på nytt."
+  "Settings changed while the editor was open. Open it again.": "Innstillingene ble endret mens vinduet var åpent. Åpne det på nytt.",
+  "Sign-in was cancelled.": "Påloggingen ble avbrutt.",
+  "Finishing the sign-in…": "Fullfører påloggingen…"
 }

@@ -75,7 +75,8 @@ the browser**. Nothing in Zendesk changes either way.
 
 Signed out, or when the sign-in needs you, the list says which: **Signed
 out**, **Checking the sign-in…**, **Waiting for the browser…** (with
-**Cancel**), **Sign-in expired** (with **Sign in**), **Can't sign in** with
+**Cancel**), **Finishing the sign-in…** while the accepted sign-in is saved,
+**Sign-in expired** (with **Sign in**), **Can't sign in** with
 the reason, each with its own icon. A first load that fails says
 **Couldn't load tickets**, with **Retry**.
 
@@ -199,7 +200,16 @@ keyring can't store, at sign-in or on a refresh, is revoked at once: sign-in
 then says why, and a refresh shows "Sign-in expired", since the stored pair
 was already spent. A new pair at sign-in is also revoked when Zendesk then
 doesn't return the signed-in user. A sign-in over a stored one revokes the
-stored pair once the new one is in the keyring. **Sign out**
+stored pair once the new one is in the keyring. Cancel stops a sign-in while
+the helper waits for the callback. Once the helper accepts the callback, it
+finishes saving and revoking even if the panel has yet to show that progress.
+The panel waits for its own login to finish before starting sign-out. An
+independent login returns `BUSY` if a login or logout already holds the lock.
+An independent logout waits up to 30 seconds for both locks together. If a
+login or logout still holds the first lock, the stored pair stays in place and
+the helper returns `BUSY`. Sign out again when the other operation finishes.
+
+**Sign out**
 removes the token from the keyring and revokes it; a refresh still running
 finishes first (up to 30 seconds), so the pair it stores is the one removed.
 If it takes longer, sign-out still clears the keyring but says it didn't

@@ -415,9 +415,13 @@ ShellRoot {
   // A stand-in helper: "now" replies at once, "slow" after a second;
   // "late" replies only when stopped (a full reply already on its way),
   // "stopped" then exits 143 with nothing; "held" replies once the test
-  // writes login.release (without it, it exits 124 after 10 s).
+  // writes login.release (without it, it exits 124 after 10 s). Sign-ins
+  // asked to stop on stdin: "accepts" had already accepted the browser's
+  // answer and replies anyway, "cancels" stops and replies CANCELLED.
   function fake(mode, reply) {
     var script = mode === "now" ? "printf '%s\\n' \"$1\""
+      : mode === "accepts" ? "read -r line; printf '%s\\n' \"$1\""
+      : mode === "cancels" ? "read -r line; [ \"$line\" = cancel ] && echo '{\"ok\":false,\"code\":\"CANCELLED\",\"error\":\"Sign-in was cancelled.\"}'"
       : mode === "slow" ? "sleep 1; printf '%s\\n' \"$1\""
       : mode === "held" ? "i=0; while [ ! -e \"$FOAMY_OUT/login.release\" ] && [ \"$i\" -lt 200 ]; do sleep 0.05; i=$((i + 1)); done; [ -e \"$FOAMY_OUT/login.release\" ] || exit 124; printf '%s\\n' \"$1\""
       : "trap 'kill $! 2>/dev/null; " + (mode === "late" ? "printf \"%s\\n\" \"$1\"; exit 0" : "exit 143") + "' TERM; sleep 30 & wait";
@@ -1096,7 +1100,7 @@ ShellRoot {
       // address's; the new one gets its own check.
       account.helperCommand = function(args) {
         var who = args[args.indexOf("--address") + 1] === "newco" ? "New" : "Old";
-        return shell.fake(args[0] === "auth-login" ? "late" : "now", { ok: true, state: "signed_in", verified: true, user: { name: who, email: who + "@example.invalid" } });
+        return shell.fake(args[0] === "auth-login" ? "accepts" : "now", { ok: true, state: "signed_in", verified: true, user: { name: who, email: who + "@example.invalid" } });
       };
       account.state = "signed_out";
       account.user = null;
@@ -1958,9 +1962,9 @@ ShellRoot {
     case 82:
       if (!check(account.signedIn && account.user && account.user.name === "Waited" && one.prefs.value("zendeskAddress") === shell.savedAddress && account.address === shell.savedAddress,
                  "the browser sign-in completes for the saved address and keeps the user who signed in")) return;
-      // Then Sign in and Cancel: this stand-in waits until it is stopped.
+      // Then Sign in and Cancel: this stand-in waits until it is asked to stop.
       account.helperCommand = function(args) {
-        return shell.fake(args[0] === "auth-login" ? "stopped" : "now", { ok: true, state: "signed_out" });
+        return shell.fake(args[0] === "auth-login" ? "cancels" : "now", { ok: true, state: "signed_out" });
       };
       account.state = "signed_out";
       account.user = null;

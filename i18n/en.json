@@ -1,6 +1,6 @@
 {
   "A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.": "A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.",
-  "A Zendesk sign-in is already waiting in the browser.": "A Zendesk sign-in is already waiting in the browser.",
+  "A Zendesk sign-in or sign-out is in progress. Try again.": "A Zendesk sign-in or sign-out is in progress. Try again.",
   "All caught up": "All caught up",
   "All read": "All read",
   "Another Zendesk request is renewing the sign-in.": "Another Zendesk request is renewing the sign-in.",
@@ -282,5 +282,7 @@
   "Edit schedule": "Edit schedule",
   "Open Edit connection to enter your Zendesk address and OAuth client ID.": "Open Edit connection to enter your Zendesk address and OAuth client ID.",
   "Couldn't open or read the settings editor.": "Couldn't open or read the settings editor.",
-  "Settings changed while the editor was open. Open it again.": "Settings changed while the editor was open. Open it again."
+  "Settings changed while the editor was open. Open it again.": "Settings changed while the editor was open. Open it again.",
+  "Sign-in was cancelled.": "Sign-in was cancelled.",
+  "Finishing the sign-in…": "Finishing the sign-in…"
 }
