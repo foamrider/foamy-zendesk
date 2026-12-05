@@ -269,7 +269,7 @@ none, they change nothing: `show` opens only the inbox.
 
 ## Install
 
-Requires Omarchy 4.5.
+Requires Omarchy 4.5 or 4.6.
 
 ```sh
 omarchy plugin add https://github.com/foamrider/foamy-zendesk.git --enable
