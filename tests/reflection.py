@@ -55,6 +55,10 @@ ShellRoot {
   readonly property var prior: ({zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"})
   // The host publishes one layout for this entry. Each monitor can receive its copy later.
   property var stored: old
+  property bool holdLayout: Quickshell.env("REFLECTION_CASE") === "late-layout"
+  property var published: holdLayout ? old : stored
+  readonly property var oldLayout: ({tray: [Object.assign({id: "foamy.zendesk"}, old)]})
+  readonly property var layout: ({left: [{id:"another.widget", future: -1}], tray: [Object.assign({id: "foamy.zendesk"}, published)]})
   property var latest: old
   property int writes: 0
   property bool reflectRetry: false
@@ -71,7 +75,7 @@ ShellRoot {
   PluginShellApi {
     id: entryApi
     pluginId: "foamy.zendesk"
-    barConfig: ({layout: {left: [{id:"another.widget", future: -1}], tray: [Object.assign({id: pluginId}, shell.stored)]}})
+    barConfig: ({layout: Quickshell.env("REFLECTION_CASE") === "late-layout" ? shell.oldLayout : shell.layout})
     _updateSettings: (id, values) => {
       if (id !== pluginId || Quickshell.env("REFLECTION_CASE") === "reject" && !shell.writes && !shell.allowRetry)
         return false
@@ -80,8 +84,8 @@ ShellRoot {
     }
   }
   property bool allowRetry: false
-  MockBar { id: barA; shell: entryApi }
-  MockBar { id: barB; shell: entryApi }
+  MockBar { id: barA; shell: entryApi; layoutConfig: shell.layout }
+  MockBar { id: barB; shell: entryApi; layoutConfig: shell.layout }
   FloatingWindow {
     implicitWidth: 1600; implicitHeight: 1000
     ScreenSim {}
@@ -118,6 +122,9 @@ ShellRoot {
     a.prefs.reflectTimeoutMs = 200
     b.prefs.reflectTimeoutMs = 200
     switch (Quickshell.env("REFLECTION_CASE")) {
+    case "late-layout":
+      b.settings = Object.assign({}, old, desired)
+      edit(a, "connection", desired, delayedLayout); break
     case "double-save": case "pending-second": case "writer-newer":
       edit(a, "connection", prior, writerHandoff); break
     case "depart-then-newer": edit(a, "connection", prior, departThenNewer); break
@@ -156,6 +163,21 @@ ShellRoot {
     default: edit(a, "connection", desired, ordinary)
     }
   }
+  function delayedLayout() {
+    // The survivor already showed this tuple before the save was accepted.
+    first.active = false
+    until(() => b.prefs.bar === barB, () => {
+      check(!page(b).settingsPage.connectionReady, "an unconfirmed public entry enabled OAuth")
+      account.signIn()
+      page(b).saveRequested("hideRead", true)
+      check(same(latest, desired) && latest.hideRead, "another write lost an accepted edit before layout publication")
+      holdLayout = false
+      until(() => !editor.busy && !account.busy && page(b).settingsPage.connectionReady, () => {
+        account.signIn()
+        until(() => !account.busy, done, "OAuth used the published entry")
+      }, "the bar published the accepted connection")
+    }, "survivor took over before layout publication")
+  }
   function writerHandoff() {
     a.settings = latest
     const mode = Quickshell.env("REFLECTION_CASE")
@@ -177,10 +199,12 @@ ShellRoot {
   }
   function takeOver() {
     stored = Object.assign({}, stored, {future: 73})
-    b.settings = Object.assign({}, old, prior)
+    b.settings = Quickshell.env("REFLECTION_CASE") === "writer-newer" ? old : Object.assign({}, old, prior)
     first.active = false
     until(() => b.prefs.bar === barB, () => {
       check(!page(b).settingsPage.connectionReady, "an old delivery enabled OAuth on the survivor")
+      if (Quickshell.env("REFLECTION_CASE") === "pending-second")
+        check(editor.busy || !!editor.error, "an older delivery acknowledged the pending editor save")
       account.signIn()
       page(b).saveRequested("hideRead", true)
       check(same(latest, desired) && latest.future === 73 && latest.hideRead, "survivor wrote an older entry")
@@ -204,6 +228,7 @@ ShellRoot {
     a.settings = stored
     until(() => !editor.busy && !account.busy && page(a).settingsPage.connectionReady, () => {
       page(a).saveRequested("hideRead", true)
+      check(!!editor.error, "the editor reported success for a superseded edit")
       check(same(latest, desired) && latest.future === 73, "unconfirmed edit overwrote external replacement")
       account.signIn()
       until(() => !account.busy, done, "single writer used the external connection")
@@ -380,6 +405,7 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     for scenario, expected_login, allowed in (
         ("immediate", [list(new) + ["--port", "48991"]], {old, new}),
         ("delayed", [list(new) + ["--port", "48991"]], {old, new}),
+        ("late-layout", [list(new) + ["--port", "48002"]], {old, new}),
         ("double-save", [list(new) + ["--port", "48002"]], {old, prior, new}),
         ("pending-second", [list(new) + ["--port", "48002"]], {old, prior, new}),
         ("writer-newer", [list(new) + ["--port", "48002"]], {old, prior, new}),

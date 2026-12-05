@@ -14,15 +14,13 @@ FoamyPrefsQueue {
   property var hostSettings: writer ? writer.settings : ({})
   readonly property var reflected: Prefs.plain(hostSettings)
   readonly property var entry: {
-    const layout = writer?.bar?.shell?.barConfig?.layout
+    const layout = writer?.bar?.layoutConfig
     if (layout && moduleName) {
       for (const section of Commons.Util.barSections) {
         const entries = layout[section]
         if (!Array.isArray(entries))
           continue
         for (const item of entries) {
-          if (item === moduleName)
-            return {}
           if (item?.id === moduleName)
             return item
         }
@@ -34,7 +32,9 @@ FoamyPrefsQueue {
   // still display its copy. Only a located entry can supply a full inline write.
   bar: entry ? writer.bar : null
   fields: Schema.fields
-  settings: entry ?? reflected
+  // The bar publishes its normalized layout on a coalesced callback. Keep an
+  // accepted patch across subsequent writes until the snapshot arrives.
+  settings: Object.assign({}, entry ?? reflected, outstanding.connection, outstanding.schedule)
 
   // At most one accepted edit per section awaits delivery to the writer.
   property var outstanding: ({})
@@ -60,7 +60,7 @@ FoamyPrefsQueue {
     const sections = Object.assign({}, outstanding)
     sections[section] = expected
     outstanding = sections
-    reconcile()
+    reconcile(false)
     return true
   }
 
@@ -71,15 +71,18 @@ FoamyPrefsQueue {
     return Schema.connectionKeys.every(key => (actual[key] === undefined ? "" : actual[key]) === (expected[key] === undefined ? "" : expected[key]))
   }
 
-  function reconcile() {
+  function reconcile(published) {
     if (!entry)
       return
     const sections = Object.assign({}, outstanding)
     for (const section of Object.keys(outstanding)) {
       const expected = sections[section]
-      if (!matches(section, expected, entry))
+      if (!matches(section, expected, entry)) {
+        // Only a new public snapshot can supersede an accepted write.
+        if (!published)
+          continue
         superseded(section)
-      else if (!matches(section, expected, reflected))
+      } else if (!matches(section, expected, reflected))
         continue
       delete sections[section]
     }
@@ -87,6 +90,6 @@ FoamyPrefsQueue {
       outstanding = sections
   }
 
-  onEntryChanged: reconcile()
-  onReflectedChanged: reconcile()
+  onEntryChanged: reconcile(true)
+  onReflectedChanged: reconcile(false)
 }
