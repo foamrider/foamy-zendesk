@@ -2023,11 +2023,11 @@ ShellRoot {
       break;
     case 90:
       if (!shell.checkEditorRequest()) return;
+      if (!check(!one.opened, "launching the external editor dismisses its popup")) return;
       if (shell.editorCase.result === "stale") {
         two.prefs.save("scheduleWednesday", "07:00-15:00");
         if (!check(one.prefs.value("scheduleWednesday") === "07:00-15:00", "another panel changed Wednesday while the editor was open")) return;
       } else if (shell.editorCase.result === "closed") {
-        one.close();
         two.openSettings();
         var page = two.popup.bodyItem.settingsPage;
         if (!check(!one.opened && two.opened && !shell.find(page, "accountButton").active && !shell.find(page, "editConnection").active,
@@ -2056,16 +2056,18 @@ ShellRoot {
           if (!check(!one.opened && account.address === "umbrella" && account.clientId === "other-client" && account.port === 48002,
                      "all connection changes applied after closing the launching popup")) return;
           two.close();
-          one.openSettings();
         }
       } else {
         if (!check(bar.saved.length === shell.editorSaves, result + " editor reply made no host write")) return;
         var errors = { invalid: "Couldn't open or read the settings editor.", stale: "Settings changed while the editor was open. Open it again.",
                        refused: "Couldn't save the setting." };
         var expectedError = errors[result] ? Kit.FoamyI18n.t(errors[result]) : "";
-        if (!check(view.settingsPage.error === expectedError, result + " editor reply shows the expected message (" + view.settingsPage.error + ")")) return;
+        one.openSettings();
+        var shownError = one.popup.bodyItem.settingsPage.error;
+        if (!check(shownError === expectedError, result + " editor reply shows the expected message (" + shownError + ")")) return;
         if (result === "refused") bar.shell = shell.inlineSaves;
       }
+      if (!one.opened) one.openSettings();
       var savedKeys = Object.keys(shell.entry).sort();
       if (!check(savedKeys.join() === Object.keys(expected).sort().join() && savedKeys.every(function(key) { return shell.entry[key] === expected[key]; }),
                  result + " editor reply preserves every other setting (" + JSON.stringify(shell.entry) + ")")) return;

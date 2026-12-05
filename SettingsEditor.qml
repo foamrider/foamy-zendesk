@@ -30,7 +30,7 @@ QtObject {
 
   function open(which, source) {
     if (busy || !source || source.busy || (which !== "schedule" && (which !== "connection" || !connectionEditable)))
-      return
+      return false
     const keys = which === "connection" ? Schema.connectionKeys : ["scheduleEnabled", "scheduleOutsideMode"].concat(Schema.dayKeys)
     const raw = {}
     const values = {}
@@ -48,8 +48,11 @@ QtObject {
     failure = ""
     section = which
     const language = FoamyI18n.language.toLowerCase().split(/[-_]/)[0]
-    if (!windowProcess.open(which, values, ["no", "nb", "nn"].includes(language) ? "no" : "en"))
+    if (!windowProcess.open(which, values, ["no", "nb", "nn"].includes(language) ? "no" : "en")) {
       processFailed()
+      return false
+    }
+    return true
   }
 
   function close() {

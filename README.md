@@ -166,8 +166,8 @@ placeholders and no unused entries.
 
 ## Zendesk sign-in
 
-In Settings, choose **Edit connection**. The separate window opens with
-your saved values. The plugin uses the OAuth authorization code grant with
+Choose **Edit connection** or **Edit schedule** in Settings. The popup closes
+and the editor opens with your saved values. The plugin uses the OAuth authorization code grant with
 PKCE for a **public** client. It needs three settings:
 
 - **Zendesk address**: `acme` or `acme.zendesk.com`.
@@ -179,7 +179,7 @@ A Zendesk admin creates the OAuth client once, in Admin Center › Apps and
 integrations › APIs › OAuth clients: kind **Public**, redirect URL
 `http://127.0.0.1:47823/callback` (or your port), allowed scope `read`.
 
-Choose **Save**, then **Sign in** in the Zendesk panel to open the browser.
+Choose **Save**, reopen Settings, then choose **Sign in** to open the browser.
 Sign-in waits until the shell reports the saved connection. While the shell
 catches up, settings saved on either monitor preserve the editor changes.
 If the panel reports a save timeout, reopen the editor to see the values

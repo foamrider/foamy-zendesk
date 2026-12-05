@@ -24,6 +24,10 @@ PanelKeyCatcher {
   property FoamyPrefsQueue prefsQueue: null
   signal saveRequested(string key, var value)
   signal retryRequested
+  function openEditor(section) {
+    if (ZendeskAccount.editor.open(section, root.prefsQueue))
+      root.closeView()
+  }
   function pref(key) {
     return Prefs.value(Schema.fields, preferences, key)
   }
@@ -1036,7 +1040,7 @@ PanelKeyCatcher {
         text: FoamyI18n.t("Edit connection")
         focusable: true
         actionEnabled: ZendeskAccount.editor.connectionEditable && !ZendeskAccount.editor.busy && !root.saving
-        onClicked: ZendeskAccount.editor.open("connection", root.prefsQueue)
+        onClicked: root.openEditor("connection")
       }
       PlainText {
         objectName: "redirectHint"
@@ -1212,7 +1216,7 @@ PanelKeyCatcher {
         text: FoamyI18n.t("Edit schedule")
         focusable: true
         actionEnabled: !ZendeskAccount.editor.busy && !root.saving
-        onClicked: ZendeskAccount.editor.open("schedule", root.prefsQueue)
+        onClicked: root.openEditor("schedule")
       }
     }
 
