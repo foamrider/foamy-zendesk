@@ -607,7 +607,7 @@ PanelKeyCatcher {
           case "checking":
             return FoamyI18n.t("Checking the sign-in…")
           case "waiting":
-            return FoamyI18n.t("Waiting for the browser…")
+            return ZendeskAccount.signInFinishing ? FoamyI18n.t("Finishing the sign-in…") : FoamyI18n.t("Waiting for the browser…")
           case "expired":
             return FoamyI18n.t("Sign-in expired")
           case "error":
@@ -631,7 +631,7 @@ PanelKeyCatcher {
           case "loading":
             return ""
           case "waiting":
-            return FoamyI18n.t("Finish signing in in your browser.")
+            return ZendeskAccount.signInFinishing ? "" : FoamyI18n.t("Finish signing in in your browser.")
           case "expired":
             return ZendeskAccount.error || FoamyI18n.t("Sign in again to keep checking for updates.")
           case "error":
@@ -652,7 +652,7 @@ PanelKeyCatcher {
           case "loading":
             return "refresh-cw"
           case "waiting":
-            return "globe"
+            return ZendeskAccount.signInFinishing ? "refresh-cw" : "globe"
           case "expired":
             return "clock"
           case "error":
@@ -689,7 +689,7 @@ PanelKeyCatcher {
             width: 22
             height: 22
             idleName: emptyState.iconName
-            spinning: root.active && (emptyState.kind === "checking" || (emptyState.kind === "loading" && TicketStore.loading))
+            spinning: root.active && (emptyState.kind === "checking" || (emptyState.kind === "waiting" && ZendeskAccount.signInFinishing) || (emptyState.kind === "loading" && TicketStore.loading))
             // Measured on the tinted disc it is drawn on.
             color: FoamyPalette.onSurface(emptyState.tone, Qt.tint(FoamyPalette.background, emptyDisc.color))
           }
@@ -738,8 +738,9 @@ PanelKeyCatcher {
           anchors.horizontalCenter: parent.horizontalCenter
           text: emptyState.action
           kind: emptyState.kind === "expired" ? "primary" : "secondary"
-          actionEnabled: emptyState.kind !== "expired" || settingsView.connectionReady
-          busy: emptyState.kind === "failed" && TicketStore.loading
+          // Cancel is inert once the helper is stopping or finishing the sign-in.
+          actionEnabled: emptyState.kind === "waiting" ? ZendeskAccount.cancelOffered : emptyState.kind !== "expired" || settingsView.connectionReady
+          busy: (emptyState.kind === "failed" && TicketStore.loading) || (emptyState.kind === "waiting" && ZendeskAccount.signInPhase === "cancelling")
           hasCursor: navCursor.at(root.emptyStop)
           cursorByKeys: navCursor.byKeys
           onHoveredChanged: if (hovered && active)
@@ -1081,8 +1082,8 @@ PanelKeyCatcher {
           Layout.alignment: Qt.AlignVCenter
           text: ZendeskAccount.signedIn ? FoamyI18n.t("Sign out") : ZendeskAccount.state === "waiting" ? FoamyI18n.t("Cancel") : FoamyI18n.t("Sign in")
           kind: ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" ? "secondary" : "primary"
-          busy: ZendeskAccount.state === "checking" || ZendeskAccount.logoutInFlight || ZendeskAccount.logoutProcess.running
-          actionEnabled: ZendeskAccount.state !== "unavailable" && (ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" || settingsView.connectionReady)
+          busy: ZendeskAccount.state === "checking" || ZendeskAccount.logoutInFlight || ZendeskAccount.logoutProcess.running || (ZendeskAccount.state === "waiting" && !ZendeskAccount.cancelOffered)
+          actionEnabled: ZendeskAccount.state !== "unavailable" && (ZendeskAccount.state === "waiting" ? ZendeskAccount.cancelOffered : ZendeskAccount.signedIn || settingsView.connectionReady)
           onClicked: {
             if (ZendeskAccount.signedIn)
               ZendeskAccount.signOut()
@@ -1265,7 +1266,7 @@ PanelKeyCatcher {
       case "signed_out":
         return FoamyI18n.t("Not signed in")
       case "waiting":
-        return FoamyI18n.t("Waiting for the browser…")
+        return ZendeskAccount.signInFinishing ? FoamyI18n.t("Finishing the sign-in…") : FoamyI18n.t("Waiting for the browser…")
       case "signed_in":
         return ZendeskAccount.user && ZendeskAccount.user.name ? FoamyI18n.t("Signed in as %1", [ZendeskAccount.user.name]) : FoamyI18n.t("Signed in")
       case "expired":
@@ -1282,7 +1283,7 @@ PanelKeyCatcher {
       case "not_configured":
         return FoamyI18n.t("Open Edit connection to enter your Zendesk address and OAuth client ID.")
       case "waiting":
-        return FoamyI18n.t("Finish signing in in your browser.")
+        return ZendeskAccount.signInFinishing ? "" : FoamyI18n.t("Finish signing in in your browser.")
       case "signed_in":
         {
           var email = ZendeskAccount.user && ZendeskAccount.user.email ? ZendeskAccount.user.email : ""

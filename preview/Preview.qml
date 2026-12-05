@@ -96,7 +96,7 @@ Item {
 
   readonly property var shellStates: [
     // The account's states: what the empty list says for each.
-    "acct-signed-out", "acct-checking", "acct-waiting", "acct-expired", "acct-error", "acct-unavailable", "wide-acct-expired", "wide-acct-error", "narrow-acct-error",
+    "acct-signed-out", "acct-checking", "acct-waiting", "acct-finishing", "wide-acct-finishing", "acct-expired", "acct-error", "acct-unavailable", "wide-acct-expired", "wide-acct-error", "narrow-acct-error",
     // An empty list with something to say in the band or the notice bar.
     "empty-outside-schedule", "hide-read-done", "wide-hide-read-done",
     // The notice bar: a failed refresh, held updates, all forms at once, and after "Show".
@@ -212,6 +212,7 @@ Item {
     account.address = signedIn ? "acme" : ""
     account.clientId = signedIn ? "foamy_zendesk" : ""
     account.port = signedIn ? 47823 : 0
+    account.signInPhase = "idle"
     account.state = signedIn ? "signed_in" : "not_configured"
     account.error = ""
     account.user = signedIn ? {
@@ -646,8 +647,10 @@ Item {
       shellAccount(view, store, account, "signed_out", "", true)
     if (name === "acct-checking")
       shellAccount(view, store, account, "checking", "", true)
-    if (name === "acct-waiting")
+    if (name === "acct-waiting" || name === "acct-finishing") {
       shellAccount(view, store, account, "waiting", "", true)
+      account.signInPhase = name === "acct-finishing" ? "finishing" : "waiting"
+    }
     if (name === "acct-expired")
       shellAccount(view, store, account, "expired", "", true)
     if (name === "acct-error" || name === "settings-acct-error")
