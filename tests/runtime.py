@@ -6,8 +6,7 @@ signed in, and tickets open in a fake xdg-open instead of a browser.
 
   python3 tests/runtime.py
 
-The host is Omarchy 4.5, the installed /usr/share/omarchy/shell
-(FOAMY_HOST_45 picks another 4.5 tree).
+The kit selects the configured test shell or the installed release.
 """
 
 import os
@@ -24,8 +23,6 @@ kit = Path(
         plugin.parent / "foamy-kit",
     )
 )
-# Set before the harness reads them.
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(kit / "preview"))
 import harness
 
@@ -2310,7 +2307,7 @@ if os.geteuid() == 0:
     sys.exit(1)
 
 run = harness.Run(
-    "4.5",
+    harness.test_host(),
     SHELL,
     plugin=plugin,
     prefix="foamy-zendesk-runtime-",

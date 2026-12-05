@@ -15,7 +15,6 @@ kit = Path(
         plugin.parent / "foamy-kit",
     )
 )
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(kit / "preview"))
 import harness
 
@@ -600,7 +599,7 @@ def check_snooze_before_first_fetch():
     thread.start()
     old_umask = os.umask(0o022)
     run = harness.Run(
-        "4.5",
+        harness.test_host(),
         SNOOZE_QML,
         plugin=plugin,
         prefix="foamy-zendesk-snooze-",
@@ -631,7 +630,7 @@ def check_snooze_before_first_fetch():
 
 def check_qml_regressions():
     run = harness.Run(
-        "4.5",
+        harness.test_host(),
         REGRESSIONS_QML,
         plugin=plugin,
         prefix="foamy-zendesk-lifecycle-",
