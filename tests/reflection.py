@@ -492,7 +492,13 @@ ShellRoot {
       page(a).saveRequested("panelWidth", "standard")
       check(latest.scheduleEnabled && latest.scheduleMonday === "08:00-16:00", "ordinary save erased the schedule")
       until(() => !editor.busy, () => {
+        const view = page(a)
+        const toggle = find(view, "scheduleEnabled")
+        const mode = find(view, "scheduleOutsideMode")
+        check(toggle.checked && !toggle.enabled && mode.visible && mode.enabled,
+              "an unconfirmed GTK switch must not block an independent mode edit")
         a.settings = latest; b.settings = latest
+        check(toggle.enabled && toggle.checked, "confirmation releases the inline schedule switch")
         check(!editor.error, "late schedule reflection clears its timeout"); invalidPort("65536")
       }, "schedule timeout")
     })

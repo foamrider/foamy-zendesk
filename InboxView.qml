@@ -21,7 +21,7 @@ PanelKeyCatcher {
   // That queue itself: a dropdown linked to it (queue,
   // queueKey) shows the saved value again at once when the queue refuses
   // its save.
-  property FoamyPrefsQueue prefsQueue: null
+  property ZendeskPreferences prefsQueue: null
   signal saveRequested(string key, var value)
   signal retryRequested
   function openEditor(section) {
@@ -1208,9 +1208,44 @@ PanelKeyCatcher {
     }
 
     FoamySettingsSection {
+      id: scheduleSection
       width: parent.width
       title: FoamyI18n.t("Schedule")
-      description: FoamyI18n.t("Dim or hide Zendesk outside your working hours.")
+      // A timed-out editor save can still be reflected. Keep its own fields
+      // read-only until the host settles them or the user retries in the editor.
+      readonly property var unconfirmed: root.prefsQueue?.outstanding.schedule
+      FoamyToggle {
+        id: weeklySchedule
+        objectName: "scheduleEnabled"
+        width: parent.width
+        label: FoamyI18n.t("Use a weekly schedule")
+        description: FoamyI18n.t("Dim or hide Zendesk outside your working hours.")
+        checked: root.pref("scheduleEnabled")
+        enabled: !root.saving && scheduleSection.unconfirmed?.scheduleEnabled === undefined
+        onClicked: root.saveRequested("scheduleEnabled", !checked)
+      }
+      FoamyDropdown {
+        objectName: "scheduleOutsideMode"
+        visible: weeklySchedule.checked
+        width: parent.width
+        compact: true
+        label: FoamyI18n.t("Outside the schedule")
+        value: root.pref("scheduleOutsideMode")
+        enabled: !root.saving && scheduleSection.unconfirmed?.scheduleOutsideMode === undefined
+        queue: root.prefsQueue
+        queueKey: "scheduleOutsideMode"
+        options: [
+          {
+            value: "mute",
+            label: FoamyI18n.t("Dim")
+          },
+          {
+            value: "hide",
+            label: FoamyI18n.t("Hide")
+          }
+        ]
+        onChanged: value => root.saveRequested("scheduleOutsideMode", value)
+      }
       FoamyButton {
         objectName: "editSchedule"
         text: FoamyI18n.t("Edit schedule")
