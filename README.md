@@ -180,7 +180,11 @@ integrations › APIs › OAuth clients: kind **Public**, redirect URL
 `http://127.0.0.1:47823/callback` (or your port), allowed scope `read`.
 
 Choose **Save**, then **Sign in** in the Zendesk panel to open the browser.
-**Cancel** in the editor discards your changes. The connection and schedule
+Sign-in waits until the shell reports the saved connection. While the shell
+catches up, settings saved on either monitor preserve the editor changes.
+If the panel reports a save timeout, reopen the editor to see the values
+the shell has reported and retry the edit. A late confirmation also enables
+sign-in. **Cancel** in the editor discards your changes. The connection and schedule
 editors run in a separate GTK process so clipboard and accessibility input
 in those windows is handled outside the desktop shell.
 

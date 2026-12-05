@@ -3,6 +3,8 @@ import QtQuick
 import Quickshell.Io
 import "kit"
 import "kit/FoamyNative.js" as FoamyNative
+import "kit/FoamyPrefs.js" as Prefs
+import "Preferences.js" as Schema
 
 // The Zendesk sign-in, shared by every bar instance. foamy-zendesk-helper
 // does the OAuth work (PKCE, public client) and keeps the tokens in the
@@ -14,11 +16,11 @@ QtObject {
   readonly property string helper: "foamy-zendesk-helper"
   property string timeoutCommand: "timeout"
 
-  // Pushed by the panels from the saved settings.
+  // The connection confirmed by the host.
   property string address: ""
   property string clientId: ""
   property int port: 0
-  readonly property bool configured: address !== "" && clientId !== "" && port > 0
+  readonly property bool configured: address !== "" && clientId !== "" && port >= 1024 && port <= 65535
 
   // not_configured, checking, signed_out, waiting (for the browser),
   // signed_in, expired, error, unavailable (no helper for this CPU).
@@ -62,6 +64,25 @@ QtObject {
   // Recheck the connection editor even if authentication changed and changed back.
   property int stateChanges: 0
   onStateChanged: stateChanges++
+  readonly property var settingsLeader: FoamyShared.leader("zendesk")
+  readonly property ZendeskPreferences preferences: ZendeskPreferences {
+    bar: account.settingsLeader ? account.settingsLeader.entryBar : null
+    moduleName: account.settingsLeader ? account.settingsLeader.entryName : ""
+    hostSettings: account.settingsLeader ? account.settingsLeader.entrySettings : ({})
+    // A partial host notification cannot start an account check or OAuth.
+    function configureAccount() {
+      if (outstanding.connection)
+        return
+      account.configure({
+        address: Prefs.value(fields, reflected, "zendeskAddress"),
+        clientId: Prefs.value(fields, reflected, "oauthClientId"),
+        port: Number(Prefs.value(fields, reflected, "oauthPort")) || Schema.defaultPort
+      })
+    }
+    onReflectedChanged: configureAccount()
+    onOutstandingChanged: configureAccount()
+  }
+  readonly property bool signInBlocked: editor.editingConnection || !!preferences.outstanding.connection
   readonly property SettingsEditor editor: SettingsEditor {
     connectionEditable: !account.signedIn && account.state !== "waiting" && !account.busy
     authRevision: account.stateChanges + account.configurations + account.signOuts
@@ -128,7 +149,7 @@ QtObject {
     start(loginProcess, "auth-login", ["--port", String(port)], "600s")
   }
   function signIn() {
-    if (editor.editingConnection || !configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
+    if (signInBlocked || !configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
       return
     // The host can reflect the new connection before its deferred status check.
     if (state === "not_configured")

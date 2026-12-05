@@ -1029,7 +1029,7 @@ PanelKeyCatcher {
       width: parent.width
       title: FoamyI18n.t("Account")
       description: ZendeskAccount.signedIn ? "" : FoamyI18n.t("Before you can sign in, a Zendesk admin must create an OAuth client. The sign-in is kept in your keyring.")
-      info: FoamyI18n.t("A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.", [settingsView.redirectUrl])
+      info: settingsView.redirectUrl === "" ? FoamyI18n.t("Choose a redirect port between 1024 and 65535.") : FoamyI18n.t("A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.", [settingsView.redirectUrl])
       FoamyButton {
         objectName: "editConnection"
         visible: !ZendeskAccount.signedIn
@@ -1042,7 +1042,7 @@ PanelKeyCatcher {
         objectName: "redirectHint"
         visible: !ZendeskAccount.signedIn
         width: parent.width
-        text: FoamyI18n.t("Redirect URL for the OAuth client: %1", [settingsView.redirectUrl])
+        text: settingsView.redirectUrl === "" ? FoamyI18n.t("Choose a redirect port between 1024 and 65535.") : FoamyI18n.t("Redirect URL for the OAuth client: %1", [settingsView.redirectUrl])
         color: FoamyPalette.mutedText
         font.pixelSize: FoamyStyle.font.bodySmall
       }
@@ -1216,8 +1216,8 @@ PanelKeyCatcher {
       }
     }
 
-    readonly property bool connectionReady: !ZendeskAccount.editor.editingConnection && !root.saving && ZendeskAccount.configured && Schema.validPort(root.pref("oauthPort"))
-    readonly property string redirectUrl: "http://127.0.0.1:" + (Number(root.pref("oauthPort")) || Schema.defaultPort) + "/callback"
+    readonly property bool connectionReady: !ZendeskAccount.signInBlocked && !root.saving && ZendeskAccount.configured && Schema.validPort(root.pref("oauthPort"))
+    readonly property string redirectUrl: !Schema.validPort(root.pref("oauthPort")) ? "" : "http://127.0.0.1:" + (Number(root.pref("oauthPort")) || Schema.defaultPort) + "/callback"
     readonly property string accountTitle: {
       switch (ZendeskAccount.state) {
       case "checking":

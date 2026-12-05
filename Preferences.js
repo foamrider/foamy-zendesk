@@ -9,6 +9,7 @@ function validPort(value) {
   return value === "" || (typeof value === "string" && /^[0-9]{4,5}$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535)
 }
 
+var connectionKeys = ["zendeskAddress", "oauthClientId", "oauthPort"]
 var defaultPort = 47823
 var refreshChoices = [60, 120, 300, 600, 900]
 
