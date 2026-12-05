@@ -12,9 +12,9 @@ How the lists are made:
 
 ## `foamy-zendesk-helper`
 
-- `bin/aarch64/foamy-zendesk-helper`: sha256 `198d36b93bc65cf296dd32dc5768ad6fb5170ae70559fd1c8a4a324e66743786`
-- `bin/x86_64/foamy-zendesk-helper`: sha256 `f7569bd4299ff6d2d253695877d6882fdbc20a5fb99eb097e3692ac419fd5dd7`
-- `native/native.pin`: source `6070963419ea3440f68f969a5983527c0b2c628f9129d06db645911e2cd0253d`, toolchain 1.99.1
+- `bin/aarch64/foamy-zendesk-helper`: sha256 `70786b762b536592dc020a950a3bd01406670eb1c59c32bfe6128af326750a34`
+- `bin/x86_64/foamy-zendesk-helper`: sha256 `8cb7a93aa27d9436907a0c36747a03e3291305306520d793f16bb874d9b267ef`
+- `native/native.pin`: source `3d3987d2dd114fdf5a622d5098d207eec9c61c86ee93f8b4192eb20456a19d13`, toolchain 1.99.1
 
 ### Crates linked into `foamy-zendesk-helper`
 

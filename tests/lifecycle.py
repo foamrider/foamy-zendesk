@@ -5,7 +5,9 @@ import os
 import socket
 import sys
 import threading
+from functools import partial
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 plugin = Path(__file__).resolve().parents[1]
 kit = Path(
@@ -141,6 +143,223 @@ ShellRoot {
     }
     return null
   }
+  // A stand-in helper with a fake keyring: a file per address under
+  // $FOAMY_OUT/mock. auth-login stores into it before it is stopped
+  // ("after") or never gets that far ("before"), and never answers;
+  // auth-status reads it, then waits for its gate file when one is named.
+  property string mockLogin: "before"
+  property string mockStatusGate: ""
+  property var mockCalls: []
+  // Every state the account passes through while recording.
+  property var seenStates: null
+  Connections {
+    target: Plugin.ZendeskAccount
+    function onStateChanged() {
+      if (shell.seenStates)
+        shell.seenStates = shell.seenStates.concat([Plugin.ZendeskAccount.state])
+    }
+  }
+  readonly property string mockScript: "dir=$FOAMY_OUT/mock; mkdir -p \"$dir\"; cmd=$1; shift; addr=; "
+    + "while [ $# -gt 0 ]; do [ \"$1\" = --address ] && addr=$2; shift; done; key=$dir/keyring-$addr; "
+    + "case $cmd in "
+    + "auth-status) stored=no; [ -e \"$key\" ] && stored=yes; "
+    + "if [ -n \"$MOCK_GATE\" ]; then i=0; while [ ! -e \"$dir/$MOCK_GATE\" ] && [ $i -lt 500 ]; do sleep 0.02; i=$((i + 1)); done; fi; "
+    + "if [ $stored = yes ]; then echo '{\"ok\":true,\"state\":\"signed_in\",\"user\":{\"name\":\"Fresh\"},\"verified\":true}'; "
+    + "else echo '{\"ok\":true,\"state\":\"signed_out\"}'; fi ;; "
+    + "auth-login) trap 'exit 143' TERM; "
+    + "if [ \"$MOCK_LOGIN\" != before ]; then printf stored > \"$key\"; printf saved > \"$dir/saved-$addr\"; fi; "
+    + "[ \"$MOCK_LOGIN\" = timeout ] && exit 124; "
+    + "read -r request; exit 1 ;; "
+    + "auth-logout) rm -f \"$key\"; echo '{\"ok\":true,\"state\":\"signed_out\"}' ;; "
+    + "esac"
+  function mockHelper(args) {
+    shell.mockCalls = shell.mockCalls.concat([args[0]])
+    return ["env", "MOCK_LOGIN=" + shell.mockLogin, "MOCK_GATE=" + shell.mockStatusGate, "sh", "-c", shell.mockScript, "mock"].concat(args)
+  }
+  FileView {
+    id: mockProbe
+    blockAllReads: true
+    printErrors: false
+  }
+  function mockFile(name) {
+    mockProbe.path = Quickshell.env("FOAMY_OUT") + "/mock/" + name
+    mockProbe.reload()
+    return mockProbe.text()
+  }
+  FileView {
+    id: signOutGate
+    path: Quickshell.env("FOAMY_OUT") + "/mock/signout.go"
+    blockWrites: true
+    printErrors: false
+  }
+  FileView {
+    id: movedGate
+    path: Quickshell.env("FOAMY_OUT") + "/mock/moved.go"
+    blockWrites: true
+    printErrors: false
+  }
+
+  // Cancel on either side of the keyring write: only the keyring knows
+  // whether the stopped helper stored the new sign-in before its reply.
+  function checkCancelAroundSave(done) {
+    var account = Plugin.ZendeskAccount
+    account.helperCommand = shell.mockHelper
+    account.configure({address: "beforesave", clientId: "foamy", port: 47410})
+    wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function(checked) {
+      check(checked, "the cancel-before-save account starts signed out (" + account.state + ")")
+      shell.mockLogin = "before"
+      shell.mockCalls = []
+      account.signIn()
+      wait.waitFor(function() { return account.loginProcess.running }, 3000, function(started) {
+        check(started && account.signInPhase === "waiting", "the sign-in to cancel before its save is waiting (" + account.signInPhase + ")")
+        account.cancelSignIn()
+        check(account.signInPhase === "cancelling" && account.state === "waiting", "Cancel waits for the helper's exit (" + account.signInPhase + ", " + account.state + ")")
+        wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
+          check(settled && account.state === "signed_out" && account.error === "" && account.user === null
+                && shell.mockCalls.join(",") === "auth-login,auth-status",
+                "Cancel before the save stays signed out after the keyring check: " + JSON.stringify([account.state, account.error, shell.mockCalls]))
+          shell.mockLogin = "after"
+          shell.mockCalls = []
+          account.configure({address: "aftersave", clientId: "foamy", port: 47410})
+          wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
+            shell.mockCalls = []
+            account.signIn()
+            wait.waitFor(function() { return shell.mockFile("saved-aftersave") === "saved" }, 5000, function(saved) {
+              check(saved && account.loginProcess.running, "the sign-in stored its tokens and has not answered")
+              account.cancelSignIn()
+              wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
+                check(settled && account.state === "signed_in" && account.signedIn && account.user && account.user.name === "Fresh"
+                      && account.verified && account.error === "" && shell.mockCalls.join(",") === "auth-login,auth-status",
+                      "Cancel after the save shows the stored sign-in: " + JSON.stringify([account.state, account.user, shell.mockCalls]))
+                checkStaleReconciliation(done)
+              })
+            })
+          })
+        })
+      })
+    })
+  }
+
+  // A reconciliation answers for the sign-in and account it started for:
+  // not after a sign-out, and not for another account.
+  function checkStaleReconciliation(done) {
+    var account = Plugin.ZendeskAccount
+    shell.mockLogin = "after"
+    shell.mockStatusGate = ""
+    account.configure({address: "signout", clientId: "foamy", port: 47410})
+    wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
+      shell.mockStatusGate = "signout.go"
+      shell.mockCalls = []
+      account.signIn()
+      wait.waitFor(function() { return shell.mockFile("saved-signout") === "saved" }, 5000, function(saved) {
+        check(saved, "the sign-in before a sign-out stored its tokens")
+        account.cancelSignIn()
+        wait.waitFor(function() { return account.signInPhase === "reconciling" && account.statusProcess.running }, 5000, function(reconciling) {
+          check(reconciling && account.state === "checking", "the stopped sign-in is reconciled (" + account.signInPhase + ", " + account.state + ")")
+          account.signIn()
+          check(account.state === "checking" && shell.mockCalls.join(",") === "auth-login,auth-status",
+                "Sign in waits until the reconciliation settles: " + JSON.stringify(shell.mockCalls))
+          account.signOut()
+          wait.waitFor(function() { return !account.logoutInFlight && !account.logoutProcess.running }, 5000, function(loggedOut) {
+            check(loggedOut && shell.mockFile("keyring-signout") === "", "the sign-out cleared the fake keyring")
+            signOutGate.setText("go\n")
+            wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
+              check(settled && account.state === "signed_out" && account.user === null && !account.verified,
+                    "a reconciliation from before a sign-out does not sign in again: " + JSON.stringify([account.state, account.user]))
+              shell.mockStatusGate = ""
+              account.configure({address: "moved", clientId: "foamy", port: 47410})
+              wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
+                shell.mockStatusGate = "moved.go"
+                shell.mockCalls = []
+                account.signIn()
+                wait.waitFor(function() { return shell.mockFile("saved-moved") === "saved" }, 5000, function(saved) {
+                  check(saved, "the sign-in before an account change stored its tokens")
+                  account.cancelSignIn()
+                  wait.waitFor(function() { return account.signInPhase === "reconciling" }, 5000, function(reconciling) {
+                    check(reconciling, "the sign-in before an account change is reconciled")
+                    shell.mockStatusGate = ""
+                    shell.seenStates = []
+                    account.configure({address: "elsewhere", clientId: "foamy", port: 47410})
+                    movedGate.setText("go\n")
+                    wait.waitFor(function() { return !account.busy && account.state !== "not_configured" && account.state !== "checking" }, 5000, function(settled) {
+                      check(settled && account.address === "elsewhere" && account.state === "signed_out" && account.user === null
+                            && shell.seenStates.indexOf("signed_in") < 0 && shell.mockCalls.join(",") === "auth-login,auth-status,auth-status",
+                            "a reconciliation for the previous account is not shown for the next: " + JSON.stringify([account.state, account.user, shell.seenStates, shell.mockCalls]))
+                      shell.seenStates = null
+                      checkUnsettledLogins(done)
+                    })
+                  })
+                })
+              })
+            })
+          })
+        })
+      })
+    })
+  }
+
+  // A sign-in that timed out after its save is signed in; a cancelled one
+  // whose keyring can't be read says why instead of claiming signed out.
+  function checkUnsettledLogins(done) {
+    var account = Plugin.ZendeskAccount
+    shell.mockLogin = "timeout"
+    account.configure({address: "slow", clientId: "foamy", port: 47410})
+    wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
+      shell.mockCalls = []
+      account.signIn()
+      wait.waitFor(function() { return !account.busy && account.state !== "waiting" && account.state !== "checking" }, 5000, function(settled) {
+        check(settled && account.signedIn && account.user && account.user.name === "Fresh" && account.error === ""
+              && shell.mockCalls.join(",") === "auth-login,auth-status",
+              "a sign-in that timed out after its save is signed in: " + JSON.stringify([account.state, account.error, shell.mockCalls]))
+        account.configure({address: "locked", clientId: "foamy", port: 47410})
+        wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
+          account.helperCommand = function(args) {
+            if (args[0] === "auth-status")
+              return ["echo", JSON.stringify({ok: false, code: "KEYRING_LOCKED", error: "locked"})]
+            return ["sh", "-c", "read -r request; exit 1"]
+          }
+          account.signIn()
+          wait.waitFor(function() { return account.loginProcess.running }, 3000, function(started) {
+            account.cancelSignIn()
+            wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
+              check(started && settled && account.state === "error" && account.error === "locked",
+                    "a cancelled sign-in whose keyring can't be read is not shown signed out: " + JSON.stringify([account.state, account.error]))
+              // No Cancel this time: the lost reply's timeout matters only
+              // when a fresh check can confirm there is no stored account.
+              function timedOut(locked, next) {
+                account.helperCommand = function(args) {
+                  if (args[0] === "auth-login")
+                    return ["sh", "-c", "exit 124"]
+                  return ["echo", JSON.stringify(locked ? {ok: false, code: "KEYRING_LOCKED", error: "unlock the keyring"}
+                                                         : {ok: true, state: "signed_out"})]
+                }
+                account.signIn()
+                wait.waitFor(function() { return !account.busy }, 5000, function(finished) {
+                  var expected = locked ? "unlock the keyring" : "Zendesk didn't answer in time."
+                  check(finished && account.state === "error" && account.error === expected,
+                        "a lost login reply with " + (locked ? "locked" : "empty") + " keyring shows " + expected + ": " + account.error)
+                  next()
+                })
+              }
+              function busyLogout() {
+                account.helperCommand = function() {
+                  return ["echo", JSON.stringify({ok: false, code: "BUSY", error: "try sign-out again"})]
+                }
+                account.signOut()
+                wait.waitFor(function() { return !account.busy }, 5000, function(finished) {
+                  check(finished && account.state === "error" && account.error === "try sign-out again",
+                        "an independent writer prevents confirmation of sign-out: " + JSON.stringify([account.state, account.error]))
+                  done()
+                })
+              }
+              timedOut(true, function() { timedOut(false, busyLogout) })
+            })
+          })
+        })
+      })
+    })
+  }
+
   function gatedHelper(name, reply) {
     var script = "i=0; while [ ! -e \"$FOAMY_OUT/" + name + "\" ] && [ \"$i\" -lt 200 ]; do sleep 0.02; i=$((i + 1)); done; printf '%s\\n' \"$1\""
     return ["sh", "-c", script, "fake", JSON.stringify(reply)]
@@ -175,7 +394,11 @@ ShellRoot {
     account.state = "signed_in"
     account.apply(JSON.stringify(prior === "error" ? {ok: false, code: "HTTP", error: "offline"} : {ok: true, state: "expired"}), 1)
     var previousError = account.error
-    account.helperCommand = function() { return ["sh", "-c", "trap 'exit 143' TERM; sleep 10 & wait"] }
+    account.helperCommand = function(args) {
+      if (args[0] === "auth-status")
+        return ["echo", JSON.stringify({ok: true, state: "signed_out"})]
+      return ["sh", "-c", "read -r request; exit 1"]
+    }
     account.signIn()
     wait.waitFor(function() { return account.loginProcess.running }, 3000, function(started) {
       check(started, "login from " + prior + " started")
@@ -297,7 +520,7 @@ ShellRoot {
             "KEYRING_LOCKED with user === null keeps signed_in (got " + account.state + ")")
       wait.waitFor(function() { return !account.busy }, 5000, function(settled) {
         check(settled, "initial account check settled")
-        checkCancelledLogin("error", function() { checkCancelledLogin("expired", function() { checkFreshConnection(shell.nextStep) }) })
+        checkCancelledLogin("error", function() { checkCancelledLogin("expired", function() { checkFreshConnection(function() { checkCancelAroundSave(shell.nextStep) }) }) })
       })
       break
 
@@ -308,7 +531,7 @@ ShellRoot {
       account.helperCommand = function(args) {
         if (args[0] === "auth-status")
           return shell.gatedHelper("gate.go", { ok: true, state: "signed_out" })
-        return ["sh", "-c", "trap 'exit 143' TERM; sleep 10 & wait"]
+        return ["sh", "-c", "read -r request; exit 1"]
       }
       account.check()
       wait.waitFor(function() { return account.statusProcess.running }, 5000, function(started) {
@@ -336,7 +559,9 @@ ShellRoot {
       account.helperCommand = function(args) {
         if (args[0] === "auth-logout")
           return shell.gatedHelper("logout-gate.go", { ok: true, state: "signed_out" })
-        return ["sh", "-c", "trap 'exit 143' TERM; sleep 10 & wait"]
+        if (args[0] === "auth-status")
+          return ["echo", JSON.stringify({ ok: true, state: "signed_out" })]
+        return ["sh", "-c", "read -r request; exit 1"]
       }
       account.signOut()
       wait.waitFor(function() { return account.logoutProcess.running }, 5000, function(started) {
@@ -640,9 +865,739 @@ def check_qml_regressions():
         run.cleanup()
 
 
+# A private keyring for the real helper: one item per account address, in
+# files beside the script, answering as the kit's fake-secret-tool.sh does.
+SIGN_IN_KEYRING = """#!/bin/sh
+d=$(dirname "$0")/keyring
+mkdir -p "$d"
+echo "$*" >>"$d/log"
+cmd=$1 host= prev=
+for arg in "$@"; do
+  [ "$prev" = host ] && host=$arg
+  prev=$arg
+done
+item=$d/item-$host
+case $cmd in
+  lookup)
+    [ -f "$item" ] && exec cat "$item"
+    exit 1
+    ;;
+  clear)
+    [ -f "$item" ] && exec rm "$item"
+    exit 1
+    ;;
+  search)
+    [ -f "$item" ] || exit 0
+    echo "[/1]"
+    printf 'secret = '
+    cat "$item"
+    echo
+    exit 0
+    ;;
+  store)
+    cat >"$item.new" && mv "$item.new" "$item"
+    exit 0
+    ;;
+esac
+exit 2
+"""
+
+SIGN_IN_QML = r"""
+import QtQuick
+import Quickshell
+import Quickshell.Io
+import "harness"
+import "plugin" as Plugin
+import "plugin/kit" as Kit
+ShellRoot {
+  id: shell
+  readonly property var account: Plugin.ZendeskAccount
+  readonly property string out: Quickshell.env("FOAMY_OUT")
+  readonly property string keyring: Quickshell.env("SIGN_IN_KEYRING") + "/keyring/item-"
+  readonly property int port: parseInt(Quickshell.env("SIGN_IN_PORT"))
+  property var failures: []
+  property var phases: []
+  property var states: []
+  property var realHelper: null
+  property bool hideAccepted: false
+  // Hold the old-pair revocation beyond the former ten-second Cancel timer.
+  Timer { id: slowRevoke; interval: 11000; onTriggered: shell.touch(releaseRevoke) }
+  FileView { id: finishCrossing; path: shell.out + "/finish-crossing"; blockWrites: true; printErrors: false }
+  // The short stop deadline used by cancellation fixtures was 300 ms.
+  Timer { id: crossedCancel; interval: 600; onTriggered: shell.touch(finishCrossing) }
+  property int browsers: 0
+  FoamyWait { id: wait }
+  Connections {
+    target: Plugin.ZendeskAccount
+    function onSignInPhaseChanged() { shell.phases = shell.phases.concat([Plugin.ZendeskAccount.signInPhase]) }
+    function onStateChanged() { shell.states = shell.states.concat([Plugin.ZendeskAccount.state]) }
+  }
+  FileView { id: probe; blockAllReads: true; printErrors: false }
+  FileView { id: browserFile; path: shell.out + "/browser"; blockWrites: true; printErrors: false }
+  FileView { id: finishFile; path: shell.out + "/browser-finish"; blockWrites: true; printErrors: false }
+  FileView { id: holdExchange; path: shell.out + "/hold-exchange"; blockWrites: true; printErrors: false }
+  FileView { id: releaseExchange; path: shell.out + "/release-exchange"; blockWrites: true; printErrors: false }
+  FileView { id: holdRevoke; path: shell.out + "/hold-revoke"; blockWrites: true; printErrors: false }
+  FileView { id: releaseRevoke; path: shell.out + "/release-revoke"; blockWrites: true; printErrors: false }
+  FileView { id: oldItem; path: shell.keyring + "acme.zendesk.com"; blockWrites: true; printErrors: false }
+  FileView { id: statusGate; path: shell.out + "/status.go"; blockWrites: true; printErrors: false }
+  // A gate file, with new text each time: FileView skips a write of the
+  // text it already holds, and the local Zendesk removes a used gate.
+  property int touches: 0
+  function touch(file) {
+    file.setText(++shell.touches + "\n")
+  }
+  function read(path) {
+    probe.path = path
+    probe.reload()
+    return probe.text()
+  }
+  function lines(name) { return read(out + "/" + name).split("\n").filter(function(line) { return line !== "" }) }
+  function stored() { return read(keyring + "acme.zendesk.com") }
+  // The authorize URLs the helper gave (offscreen Qt opens no browser).
+  function authorizes() { return lines("helper-out").filter(function(line) { return line.indexOf('"authorize"') >= 0 }).length }
+  function exchanges() { return lines("zendesk.log").filter(function(line) { return line.indexOf("POST /oauth/tokens authorization_code") === 0 }).length }
+  function revokes(token) { return lines("zendesk.log").filter(function(line) { return line === "DELETE Bearer " + token }).length }
+  function check(ok, label) {
+    if (!ok)
+      shell.failures = shell.failures.concat([label])
+    return ok
+  }
+  function find(item, name) {
+    if (!item) return null
+    if (item.objectName === name) return item
+    for (var i = 0; i < item.children.length; i++) {
+      var hit = find(item.children[i], name)
+      if (hit) return hit
+    }
+    return null
+  }
+  // The browser (tests/lifecycle.py) answers the latest authorize URL:
+  // "full" sends the callback, "partial" sends all but the head's end and
+  // finishes when told. Its outcome: signed, cancelled or refused.
+  function browse(mode) {
+    shell.browsers++
+    browserFile.setText(shell.browsers + " " + mode + "\n")
+    return shell.browsers
+  }
+  function browsed(n) { return read(out + "/browser-" + n + ".done").trim() }
+  // Signs in, up to the helper's authorize URL.
+  function start(next) {
+    var opened = authorizes()
+    shell.phases = []
+    account.signIn()
+    wait.waitFor(function() { return authorizes() === opened + 1 && account.signInPhase === "waiting" }, 5000, function(ok) {
+      check(ok, "the real helper asked to open the browser (" + account.signInPhase + ", " + account.error + ")")
+      next()
+    })
+  }
+  function settled(next) {
+    wait.waitFor(function() { return !account.busy }, 20000, function(ok) {
+      check(ok, "the sign-in settled (" + account.signInPhase + ")")
+      next()
+    })
+  }
+  function signOut(next) {
+    if (!account.signedIn) { next(); return }
+    account.signOut()
+    wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 10000, function(ok) {
+      check(ok && stored() === "", "signed out again (" + account.state + ")")
+      next()
+    })
+  }
+  // A stored pair the next sign-in replaces: Zendesk refuses it (expired).
+  function seedOld(next) {
+    oldItem.setText(JSON.stringify({access_token: "OLD", user: {name: "Old " + ++shell.touches}}))
+    account.check()
+    wait.waitFor(function() { return !account.busy && account.state === "expired" }, 10000, function(ok) {
+      check(ok, "the stored pair is expired (" + account.state + ")")
+      next()
+    })
+  }
+  function ui() {
+    var view = panel.popup.bodyItem
+    return {title: find(view, "emptyTitle"), action: find(view, "emptyAction")}
+  }
+  FloatingWindow {
+    implicitWidth: 1920
+    implicitHeight: 1080
+    ScreenSim {}
+    Plugin.Panel {
+      id: panel
+      // The confirmed connection the account starts from.
+      settings: ({ panelWidth: "standard", zendeskAddress: "acme", oauthClientId: "foamy", oauthPort: String(shell.port) })
+      x: 1400
+      y: 4
+      width: 45
+      height: 26
+    }
+  }
+  MockBar {
+    id: bar
+    layoutConfig: ({right: [Object.assign({id: "foamy.zendesk"}, panel.settings)]})
+  }
+
+  // A sign-in nobody cancels returns its reply.
+  function normalReturn(next) {
+    start(function() {
+      var n = browse("full")
+      settled(function() {
+        check(browsed(n) === "signed" && account.signedIn && account.user && account.user.name === "Alex" && account.verified
+              && stored().indexOf("NEW") >= 0 && shell.phases.indexOf("reconciling") < 0,
+              "a sign-in nobody cancels is signed in: " + JSON.stringify([browsed(n), account.state, account.user, shell.phases]))
+        signOut(next)
+      })
+    })
+  }
+  // Cancel while the browser is open: the helper stops at once with its
+  // reply, and asks Zendesk nothing; its listener is gone.
+  function cancelBefore(next) {
+    start(function() {
+      var exchanged = exchanges()
+      var asked = Date.now()
+      account.cancelSignIn()
+      check(account.signInPhase === "cancelling" && account.state === "waiting", "Cancel waits for the helper (" + account.signInPhase + ")")
+      settled(function() {
+        check(account.state === "signed_out" && account.error === "" && account.user === null && Date.now() - asked < 3000
+              && exchanges() === exchanged && stored() === "" && shell.phases.indexOf("reconciling") < 0,
+              "Cancel before the browser answers stops the sign-in with its reply: "
+              + JSON.stringify([account.state, account.error, Date.now() - asked, shell.phases]))
+        var n = browse("full")
+        wait.waitFor(function() { return browsed(n) !== "" }, 5000, function() {
+          check(browsed(n) === "refused", "the cancelled sign-in no longer listens (" + browsed(n) + ")")
+          next()
+        })
+      })
+    })
+  }
+  // Cancel while the browser's answer is on its way: one winner, and the
+  // browser, the keyring and the account agree on it.
+  function cancelCrossing(next) {
+    start(function() {
+      var exchanged = exchanges()
+      var n = browse("partial")
+      wait.waitFor(function() { return read(out + "/browser-" + n + ".sent") !== "" }, 5000, function(sent) {
+        check(sent, "the browser's answer is on its way")
+        account.cancelSignIn()
+        finishFile.setText(n + "\n")
+        settled(function() {
+          var page = browsed(n)
+          var cancelled = page === "cancelled" && account.state === "signed_out" && account.error === "" && stored() === ""
+                          && exchanges() === exchanged && shell.phases.indexOf("finishing") < 0
+          var accepted = page === "signed" && account.signedIn && stored().indexOf("NEW") >= 0 && shell.phases.indexOf("finishing") >= 0
+          check(cancelled || accepted, "a Cancel crossing the browser's answer has one outcome: " + JSON.stringify([page, account.state, account.error, shell.phases]))
+          console.log("FOAMY NOTE crossing Cancel: " + (cancelled ? "Cancel won" : "the browser's answer won"))
+          signOut(next)
+        })
+      })
+    })
+  }
+  // Cancel after the helper accepted the browser's answer, also when it
+  // crosses the helper's "accepted": the sign-in finishes; Cancel is inert
+  // and the panel says the sign-in is finishing; Sign in can't start
+  // another one meanwhile.
+  function cancelAfter(next) {
+    shell.touch(holdExchange)
+    start(function() {
+      var n = browse("full")
+      wait.waitFor(function() { return browsed(n) !== "" }, 5000, function() {
+        check(browsed(n) === "signed", "the browser's answer was accepted (" + browsed(n) + ")")
+        var phase = account.signInPhase
+        account.cancelSignIn()
+        console.log("FOAMY NOTE Cancel after acceptance met phase " + phase)
+        wait.waitFor(function() { return account.signInPhase === "finishing" && read(out + "/exchange-held") !== "" }, 5000, function(finishing) {
+          var view = ui()
+          check(finishing && account.state === "waiting" && view.title.text === Kit.FoamyI18n.t("Finishing the sign-in…")
+                && view.title.visible && view.action.visible && !view.action.active,
+                "the panel says the sign-in is finishing and Cancel is inert: " + JSON.stringify([account.signInPhase, view.title.text, view.action.active]))
+          account.cancelSignIn()
+          var opened = authorizes()
+          account.signIn()
+          check(account.signInPhase === "finishing" && authorizes() === opened && account.loginProcess.running,
+                "Sign in waits for the finishing sign-in")
+          shell.touch(releaseExchange)
+          settled(function() {
+            check(account.signedIn && account.user && account.user.name === "Alex" && stored().indexOf("NEW") >= 0,
+                  "a sign-in cancelled after acceptance is signed in: " + JSON.stringify([account.state, account.error]))
+            signOut(next)
+          })
+        })
+      })
+    })
+  }
+  // Both sides of the save, over a stored pair: the new pair is stored and
+  // the replaced one revoked whatever Cancel asked.
+  function cancelBeforeSave(next) {
+    shell.hideAccepted = true
+    seedOld(function() {
+      shell.touch(holdExchange)
+      start(function() {
+        browse("full")
+        var before = revokes("OLD")
+        wait.waitFor(function() { return read(out + "/exchange-held") !== "" }, 5000, function(held) {
+          check(held && stored().indexOf("OLD") >= 0, "the exchange waits before the save")
+          account.cancelSignIn()
+          shell.touch(releaseExchange)
+          settled(function() {
+            check(account.signedIn && stored().indexOf("NEW") >= 0 && revokes("OLD") === before + 1,
+                  "Cancel before the save: stored and the old pair revoked: " + JSON.stringify([account.state, stored(), lines("zendesk.log")]))
+            signOut(next)
+          })
+        })
+      })
+    })
+  }
+  function cancelAfterSave(next) {
+    seedOld(function() {
+      shell.touch(holdRevoke)
+      start(function() {
+        var before = revokes("OLD")
+        browse("full")
+        wait.waitFor(function() { return read(out + "/revoke-held") !== "" }, 5000, function(held) {
+          check(held && stored().indexOf("NEW") >= 0 && revokes("OLD") === before,
+                "the new pair is stored before the old one is revoked: " + JSON.stringify([held, stored(), lines("zendesk.log")]))
+          check(account.signInPhase === "waiting", "acceptance has not reached the panel")
+          account.cancelSignIn()
+          slowRevoke.restart()
+          settled(function() {
+            check(account.signedIn && stored().indexOf("NEW") >= 0 && revokes("OLD") === before + 1
+                  && shell.phases.indexOf("reconciling") < 0,
+                  "Cancel after the save: signed in and the old pair revoked: " + JSON.stringify([account.state, lines("zendesk.log")]))
+            signOut(next)
+          })
+        })
+      })
+    })
+  }
+  // The helper ends after its save without a reply: the keyring says.
+  function lostReply(next) {
+    shell.hideAccepted = false
+    seedOld(function() {
+      shell.touch(holdRevoke)
+      start(function() {
+        browse("full")
+        wait.waitFor(function() { return read(out + "/revoke-held") !== "" }, 5000, function(held) {
+          check(held && account.signInPhase === "finishing", "the sign-in is saved and finishing")
+          account.loginProcess.running = false
+          wait.waitFor(function() { return shell.phases.indexOf("reconciling") >= 0 }, 5000, function(reconciling) {
+            check(reconciling, "a sign-in without its reply is reconciled: " + JSON.stringify(shell.phases))
+            shell.touch(releaseRevoke)
+            settled(function() {
+              check(account.signedIn && account.user && account.user.name === "Alex",
+                    "the keyring shows the sign-in the stopped helper saved: " + JSON.stringify([account.state, account.error]))
+              signOut(next)
+            })
+          })
+        })
+      })
+    })
+  }
+  // Deliver acceptance only after the helper reads Cancel. The delayed
+  // final reply must finish this login without a status reconciliation.
+  function acceptedAfterCancel(next) {
+    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Crossed"}})
+    account.helperCommand = function(args) {
+      if (args[0] !== "auth-login")
+        return shell.realHelper(args)
+      var script = "IFS= read -r request && [ \"$request\" = cancel ] || exit 1; "
+                 + "printf '%s\\n' '{\"event\":\"accepted\"}'; "
+                 + "while [ ! -f \"$FOAMY_OUT/finish-crossing\" ]; do sleep 0.02; done; "
+                 + "printf '%s' \"$2\" | secret-tool store host acme.zendesk.com || exit 1; printf '%s\\n' \"$1\""
+      return ["sh", "-c", script, "crossing", reply, JSON.stringify({access_token: "CROSSED", user: {name: "Crossed"}})]
+    }
+    shell.phases = []
+    account.signIn()
+    wait.waitFor(function() { return account.loginProcess.running }, 5000, function(started) {
+      account.cancelSignIn()
+      check(started && account.signInPhase === "cancelling", "Cancel is pending before acceptance is delivered")
+      wait.waitFor(function() { return account.signInPhase === "finishing" }, 3000, function(finishing) {
+        check(finishing && !account.cancelOffered && account.loginProcess.running,
+              "acceptance delivered after Cancel enters finishing while the helper still owns the save")
+        crossedCancel.restart()
+        settled(function() {
+          check(account.signedIn && account.verified && account.user && account.user.name === "Crossed"
+                && shell.phases.indexOf("reconciling") < 0,
+                "the accepted helper's final reply settles the crossed Cancel: " + JSON.stringify([account.state, shell.phases]))
+          account.helperCommand = shell.realHelper
+          signOut(next)
+        })
+      })
+    })
+  }
+  // A helper that never answers Cancel is stopped when the wait for it
+  // ends; the keyring says how its sign-in ended.
+  function unanswered(next) {
+    account.timeoutCommand = "short-login-deadline"
+    account.helperCommand = function(args) {
+      return args[0] === "auth-login" ? ["sh", "-c", "trap 'exit 143' TERM; sleep 30 & wait"] : shell.realHelper(args)
+    }
+    shell.phases = []
+    account.signIn()
+    wait.waitFor(function() { return account.loginProcess.running }, 5000, function() {
+      account.cancelSignIn()
+      settled(function() {
+        check(account.state === "signed_out" && account.error === "" && shell.phases.indexOf("reconciling") >= 0,
+              "an unanswered Cancel ends in time and restores the state: " + JSON.stringify([account.state, account.error, shell.phases]))
+        account.timeoutCommand = "timeout"
+        account.helperCommand = shell.realHelper
+        next()
+      })
+    })
+  }
+  // Sign-out while the sign-in finishes: its reply is stale, and sign-out
+  // waits for its save and removes it.
+  function signOutWhileFinishing(next) {
+    shell.hideAccepted = true
+    shell.touch(holdExchange)
+    start(function() {
+      browse("full")
+      wait.waitFor(function() { return account.signInPhase === "waiting" && read(out + "/exchange-held") !== "" }, 5000, function(ok) {
+        check(ok, "finishing before the sign-out")
+        var issued = exchanges()
+        account.signOut()
+        shell.states = []
+        shell.touch(releaseExchange)
+        settled(function() {
+          check(account.state === "signed_out" && account.user === null && stored() === "" && revokes("NEW" + issued) === 1
+                && shell.states.indexOf("signed_in") < 0,
+                "a sign-out during the finish removes the new sign-in: " + JSON.stringify([account.state, stored(), shell.states, lines("zendesk.log")]))
+          next()
+        })
+      })
+    })
+  }
+  // Another connection while the sign-in finishes: its reply belongs to the
+  // old address; the new one is checked after it, and the finished sign-in
+  // is the old address's.
+  function configureWhileFinishing(next) {
+    shell.touch(holdExchange)
+    start(function() {
+      browse("full")
+      wait.waitFor(function() { return account.signInPhase === "waiting" && read(out + "/exchange-held") !== "" }, 5000, function(ok) {
+        check(ok, "finishing before the connection changes")
+        account.configure({address: "other", clientId: "foamy", port: shell.port})
+        shell.states = []
+        shell.touch(releaseExchange)
+        wait.waitFor(function() { return !account.busy && account.state !== "not_configured" && account.state !== "checking" }, 20000, function(done) {
+          check(done && account.address === "other" && account.state === "signed_out" && shell.states.indexOf("signed_in") < 0
+                && read(keyring + "other.zendesk.com") === "" && stored().indexOf("NEW") >= 0,
+                "a sign-in for the previous connection is not shown for the next: " + JSON.stringify([account.state, shell.states]))
+          account.configure({address: "acme", clientId: "foamy", port: shell.port})
+          wait.waitFor(function() { return !account.busy && account.state !== "not_configured" && account.state !== "checking" }, 10000, function() {
+            check(account.signedIn, "the finished sign-in belongs to its own address (" + account.state + ")")
+            signOut(next)
+          })
+        })
+      })
+    })
+  }
+  // A sign-out requested for the finishing login must still clear that
+  // address if settings change before the logout helper can start.
+  function moveAfterSignOut(next) {
+    shell.touch(holdExchange)
+    start(function() {
+      browse("full")
+      wait.waitFor(function() { return read(out + "/exchange-held") !== "" }, 5000, function(held) {
+        check(held, "the original connection is exchanging its code")
+        var issued = exchanges()
+        account.signOut()
+        account.configure({address: "other", clientId: "foamy", port: shell.port})
+        shell.touch(releaseExchange)
+        wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 15000, function(done) {
+          check(done && account.address === "other" && stored() === "" && revokes("NEW" + issued) === 1,
+                "the deferred sign-out clears and revokes the original connection")
+          account.configure({address: "acme", clientId: "foamy", port: shell.port})
+          wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function(checked) {
+            check(checked, "a fresh check confirms the original account was signed out")
+            next()
+          })
+        })
+      })
+    })
+  }
+  // A check that started before configure() answers for the old address:
+  // its "helper unavailable" exit doesn't mark the new one unavailable.
+  function staleUnavailable(next) {
+    shell.hideAccepted = false
+    account.helperCommand = function(args) {
+      if (args[args.indexOf("--address") + 1] === "gone")
+        return ["sh", "-c", "i=0; while [ ! -e \"$FOAMY_OUT/status.go\" ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i + 1)); done; exit 127"]
+      return shell.realHelper(args)
+    }
+    account.configure({address: "gone", clientId: "foamy", port: shell.port})
+    wait.waitFor(function() { return account.statusProcess.running }, 5000, function(started) {
+      check(started, "the old address's check runs")
+      account.configure({address: "acme", clientId: "foamy", port: shell.port})
+      shell.touch(statusGate)
+      wait.waitFor(function() { return !account.busy && account.state !== "not_configured" && account.state !== "checking" }, 10000, function() {
+        check(account.state === "signed_out" && account.error === "",
+              "a stale unavailable check leaves the new address available: " + JSON.stringify([account.state, account.error]))
+        account.helperCommand = shell.realHelper
+        next()
+      })
+    })
+  }
+  // Lines before the final reply, and after it: only the reply settles,
+  // also when the exit follows at once.
+  function replyOrder(next) {
+    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Order"}})
+    // Stand-ins only: the real helper's keyring holds no sign-in to check
+    // or fetch for, and a check would answer signed out.
+    var fetch = Plugin.TicketStore.helperCommand
+    Plugin.TicketStore.helperCommand = function() { return ["echo", JSON.stringify({ok: false, code: "NETWORK", error: "offline"})] }
+    account.helperCommand = function(args) {
+      if (args[0] !== "auth-login")
+        return ["echo", reply]
+      return ["sh", "-c", "printf '%s\\n' '{\"event\":\"progress\"}' 'not json' '{\"event\":\"accepted\"}' \"$1\" '{\"event\":\"later\"}' '[1]'", "fake", reply]
+    }
+    shell.phases = []
+    account.signIn()
+    settled(function() {
+      check(account.signedIn && account.user && account.user.name === "Order" && shell.phases.indexOf("finishing") >= 0,
+            "only the final reply settles the sign-in: " + JSON.stringify([account.state, account.user, shell.phases]))
+      account.helperCommand = function(args) {
+        if (args[0] !== "auth-login")
+          return shell.realHelper(args)
+        return ["sh", "-c", "printf '%s\\n' '{\"event\":\"accepted\"}' '{\"event\":\"other\"}'"]
+      }
+      account.state = "signed_out"
+      account.user = null
+      shell.phases = []
+      account.signIn()
+      settled(function() {
+        check(shell.phases.indexOf("reconciling") >= 0 && account.state === "error" && account.error === Kit.FoamyI18n.t("The Zendesk helper failed."),
+              "events without a final reply settle nothing: the keyring is asked: " + JSON.stringify([account.state, account.error, shell.phases]))
+        account.helperCommand = shell.realHelper
+        Plugin.TicketStore.helperCommand = fetch
+        account.check()
+        settled(next)
+      })
+    })
+  }
+
+  Component.onCompleted: {
+    panel.bar = bar
+    panel.moduleName = "foamy.zendesk"
+    // The real helper, its output also kept in helper-out for the browser.
+    var real = account.helperCommand
+    shell.realHelper = function(args) {
+      if (args[0] === "auth-login" && shell.hideAccepted)
+        return ["bash", "-c", "set -o pipefail; \"$@\" | tee -a \"$FOAMY_OUT/helper-out\" | sed -u '/\"accepted\"/d'", "hide-event"].concat(real(args))
+      return ["bash", "-c", "set -o pipefail; \"$@\" | tee -a \"$FOAMY_OUT/helper-out\"", "tee-helper"].concat(real(args))
+    }
+    account.helperCommand = shell.realHelper
+    account.configure({address: "acme", clientId: "foamy", port: shell.port})
+    wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 10000, function(ok) {
+      check(ok, "the real helper finds no sign-in (" + account.state + ": " + account.error + ")")
+      panel.openSettings()
+      panel.popup.bodyItem.editingSettings = false
+      var steps = [acceptedAfterCancel, normalReturn, cancelBefore, cancelCrossing, cancelAfter, cancelBeforeSave, cancelAfterSave, lostReply,
+                   unanswered, signOutWhileFinishing, configureWhileFinishing, moveAfterSignOut, staleUnavailable, replyOrder]
+      var at = 0
+      function next() {
+        if (shell.failures.length || at === steps.length) {
+          console.log(shell.failures.length ? "FOAMY FAIL " + shell.failures.join(" ;; ") : "FOAMY DONE sign-in cancellation passed")
+          Qt.quit()
+          return
+        }
+        steps[at++](next)
+      }
+      next()
+    })
+  }
+}
+"""
+
+
+class SignInZendesk:
+    """A local Zendesk for the real helper: tokens NEW<n> for each code,
+    OLD refused, every request logged to zendesk.log. A gate file
+    (hold-exchange, hold-revoke) holds that request until its release file
+    appears; `<name>-held` says it is held."""
+
+    def __init__(self, out):
+        self.out = out
+        self.issued = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(16)
+        self.listener.settimeout(0.2)
+        self.base = f"http://127.0.0.1:{self.listener.getsockname()[1]}"
+        self.threads = [threading.Thread(target=self.serve, daemon=True)]
+        self.threads[0].start()
+
+    def log(self, line):
+        with self.lock, (self.out / "zendesk.log").open("a") as log:
+            log.write(line + "\n")
+
+    def held(self, name):
+        hold, release = self.out / f"hold-{name}", self.out / f"release-{name}"
+        if not hold.exists():
+            return
+        (self.out / f"{name}-held").write_text("held\n")
+        harness.wait_for(release.exists, timeout=20, stop=self.stop.is_set)
+        for path in (hold, release, self.out / f"{name}-held"):
+            path.unlink(missing_ok=True)
+
+    def answer(self, method, path, auth, body):
+        if method == "POST" and path == "/oauth/tokens":
+            if body.get("grant_type") != "authorization_code":
+                return 400, {"error": "invalid_grant"}
+            self.log(f"POST /oauth/tokens authorization_code {body.get('code')}")
+            self.held("exchange")
+            with self.lock:
+                self.issued += 1
+                token = f"NEW{self.issued}"
+            return 200, {"access_token": token, "refresh_token": "R" + token, "expires_in": 3600}
+        if method == "GET" and path == "/api/v2/users/me.json":
+            if auth == "Bearer OLD":
+                return 401, {}
+            return 200, {"user": {"id": 7, "name": "Alex", "email": "alex@example.invalid"}}
+        if method == "DELETE":
+            if auth == "Bearer OLD":
+                self.held("revoke")
+            self.log(f"DELETE {auth}")
+            return 204, None
+        return 404, {}
+
+    def handle(self, conn):
+        with conn:
+            conn.settimeout(30)
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) < 65536:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            head, _, rest = data.partition(b"\r\n\r\n")
+            lines = head.decode("latin-1").split("\r\n")
+            method, path = lines[0].split(" ")[:2]
+            headers = {k.lower(): v for k, _, v in (line.partition(": ") for line in lines[1:])}
+            length = int(headers.get("content-length", "0"))
+            while len(rest) < length:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                rest += chunk
+            try:
+                body = json.loads(rest or b"null") or {}
+            except ValueError:
+                body = {}
+            status, reply = self.answer(method, path, headers.get("authorization", ""), body)
+            raw = b"" if reply is None else json.dumps(reply).encode()
+            conn.sendall(
+                f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode()
+                + raw
+            )
+
+    def serve(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            worker = threading.Thread(target=self.handle, args=(conn,), daemon=True)
+            self.threads.append(worker)
+            worker.start()
+
+    def close(self):
+        self.stop.set()
+        self.listener.close()
+        for thread in self.threads:
+            thread.join(timeout=5)
+
+
+def _finished(finish, number):
+    """Whether the test told the browser to finish request `number`."""
+    return finish.exists() and finish.read_text().strip() == str(number)
+
+
+def _browser(out, port, stop):
+    """Answers the latest authorize URL each time the test writes `browser`."""
+    done = 0
+    while not stop.is_set():
+        if not harness.wait_for(lambda: (out / "browser").exists(), timeout=1, stop=stop.is_set):
+            continue
+        number, _, mode = (out / "browser").read_text().strip().partition(" ")
+        if int(number) <= done:
+            stop.wait(0.02)
+            continue
+        done = int(number)
+        url = next(
+            json.loads(line)["url"]
+            for line in reversed((out / "helper-out").read_text().splitlines())
+            if '"authorize"' in line
+        )
+        state = parse_qs(urlsplit(url).query)["state"][0]
+        request = f"GET /callback?code=C{done}&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n".encode()
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=10) as conn:
+                conn.sendall(request)
+                if mode == "partial":
+                    (out / f"browser-{done}.sent").write_text("sent\n")
+                    harness.wait_for(partial(_finished, out / "browser-finish", done), timeout=10, stop=stop.is_set)
+                conn.sendall(b"\r\n")
+                page = b""
+                while chunk := conn.recv(4096):
+                    page += chunk
+            outcome = (
+                "signed"
+                if b"Signed in to Zendesk" in page
+                else "cancelled"
+                if b"Sign-in cancelled" in page
+                else "other"
+            )
+        except OSError:
+            outcome = "refused"
+        (out / f"browser-{done}.done").write_text(outcome + "\n")
+
+
+def check_sign_in_cancellation():
+    """The real helper, a local Zendesk and a private keyring: Cancel before,
+    across and after the browser's answer, the save and the revocation."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    run = harness.Run(
+        harness.test_host(),
+        SIGN_IN_QML,
+        plugin=plugin,
+        prefix="foamy-zendesk-sign-in-",
+        fakebin={
+            "secret-tool": SIGN_IN_KEYRING,
+            "short-login-deadline": '#!/bin/sh\nterm=$1; limit=$2; shift 2\n[ "$limit" = 600s ] && limit=1s\nexec timeout "$term" "$limit" "$@"\n',
+        },
+    )
+    zendesk = SignInZendesk(run.out)
+    stop = threading.Event()
+    browser = threading.Thread(target=_browser, args=(run.out, port, stop), daemon=True)
+    run.env["FOAMY_ZENDESK_BASE_URL"] = zendesk.base
+    run.env["SIGN_IN_KEYRING"] = str(run.base / "bin")
+    run.env["SIGN_IN_PORT"] = str(port)
+    browser.start()
+    try:
+        run.run(timeout=120)
+        notes = [line for line in run.log.splitlines() if "FOAMY NOTE" in line]
+        print(*notes, sep="\n")
+        if not run.ok:
+            print(run.log)
+            return False
+        return _verify_clean_run(run)
+    finally:
+        stop.set()
+        browser.join(timeout=5)
+        zendesk.close()
+        run.cleanup()
+
+
 if __name__ == "__main__":
     ok_snooze = check_snooze_before_first_fetch()
     ok_reg = check_qml_regressions()
-    if not (ok_snooze and ok_reg):
+    ok_sign_in = check_sign_in_cancellation()
+    if not (ok_snooze and ok_reg and ok_sign_in):
         sys.exit(1)
     print("PASS: lifecycle and state-dir regressions")

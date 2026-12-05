@@ -32,7 +32,7 @@
 //! - `{"ok":true,"state":"signed_out"}`, `{"ok":true,"state":"expired"}`,
 //! - `{"ok":false,"code":…,"error":…}` with code `INVALID_ARGUMENT`,
 //!   `KEYRING_UNAVAILABLE`, `KEYRING_LOCKED`, `PORT_IN_USE`, `BUSY`,
-//!   `LOCK_UNAVAILABLE`, `TIMEOUT`, `ACCESS_DENIED`, `EXPIRED`, `SIGNED_OUT`,
+//!   `LOCK_UNAVAILABLE`, `TIMEOUT`, `ACCESS_DENIED`, `CANCELLED`, `EXPIRED`, `SIGNED_OUT`,
 //!   `NETWORK`, `HTTP`, `TLS_UNSUPPORTED` or `INTERNAL`.
 //!
 //! Every `error` is a catalog key of the plugin's `i18n/en.json`; varying
@@ -41,7 +41,12 @@
 //!
 //! `auth-login` first prints `{"event":"authorize","url":…}`: the caller opens
 //! that URL in the browser. The helper then waits up to five minutes for the
-//! redirect, exchanges the code and stores the tokens. Access tokens are
+//! redirect, exchanges the code and stores the tokens. Once it has accepted
+//! the browser's answer it prints `{"event":"accepted"}`. A `cancel` line on
+//! its standard input stops a sign-in that still waits for the browser
+//! (`CANCELLED`, the code never exchanged); after `accepted` it changes
+//! nothing and the sign-in finishes. Only the final reply says how a
+//! sign-in ended. Without input (a terminal, end of input) it waits as before. Access tokens are
 //! refreshed (and the rotated pair stored before use) when they expire.
 //! `FOAMY_ZENDESK_BASE_URL` (a loopback `http://` URL only) replaces
 //! `https://<address>` in tests.
@@ -66,7 +71,12 @@
 //! - `auth-status` saves the user's name under the lock the same way, skips
 //!   the save without it, and answers `signed_out` when the sign-in went
 //!   meanwhile.
-//! - `auth-login` checks the lock before opening the browser
+//! - Login and logout first claim `login.lock` and hold it through revocation.
+//!   Login immediately reports contention. Logout shares its 30-second wait
+//!   between the two locks. If login.lock is still held, logout returns
+//!   `BUSY` with the stored pair untouched. The browser wait leaves the token
+//!   lock available for refreshes.
+//! - `auth-login` checks the token lock before opening the browser
 //!   (`LOCK_UNAVAILABLE`), and exchanges the code and stores the new pair
 //!   holding it, so a refresh of an older pair can't overwrite it. When
 //!   Zendesk doesn't give the user for it, or the keyring doesn't store it,
@@ -94,14 +104,19 @@ mod text;
 mod tickets;
 mod vault;
 
+use std::io::{ErrorKind, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use foamy_helper::{Failure, json};
 use serde_json::{Value, json as value};
 
 const LOGIN_WAIT: Duration = Duration::from_secs(300);
+/// The most of `auth-login`'s control input read, and of one line kept.
+const MAX_CONTROL: usize = 4096;
+const MAX_CONTROL_LINE: usize = 16;
 
 fn usage() -> Failure {
     Failure::coded(
@@ -141,6 +156,41 @@ fn known_from_stdin() -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Reads `auth-login`'s control input on its own thread: a `cancel` line
+/// asks `gate` to cancel, and the gate decides whether it still can. Other
+/// lines are ignored. End of input asks nothing, and reading stops after
+/// [`MAX_CONTROL`] bytes or the first `cancel`.
+fn watch_control(
+    mut input: impl Read + Send + 'static,
+    gate: Arc<auth::Gate>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut line = Vec::with_capacity(MAX_CONTROL_LINE + 1);
+        let mut chunk = [0u8; 256];
+        let mut left = MAX_CONTROL;
+        while left > 0 {
+            let n = match input.read(&mut chunk[..left.min(256)]) {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            };
+            left -= n;
+            for &byte in &chunk[..n] {
+                if byte == b'\n' {
+                    if line == b"cancel" {
+                        gate.cancel();
+                        return;
+                    }
+                    line.clear();
+                } else if line.len() <= MAX_CONTROL_LINE {
+                    line.push(byte);
+                }
+            }
+        }
+    })
+}
+
 fn run(args: Vec<String>) -> Result<Value, Failure> {
     let command = args.first().ok_or_else(usage)?.as_str();
     let rest = &args[1..];
@@ -168,9 +218,20 @@ fn run(args: Vec<String>) -> Result<Value, Failure> {
         "auth-login" => {
             let port = oauth::validate_port(option(rest, "--port").ok_or_else(usage)?)?;
             let _ = state_dir();
-            account.login(port, LOGIN_WAIT, |url| {
-                let _ = json::print_line(&value!({"event": "authorize", "url": url}));
-            })
+            let gate = Arc::new(auth::Gate::default());
+            // Not joined: it may wait for input until the helper exits.
+            let _ = watch_control(std::io::stdin(), Arc::clone(&gate));
+            account.login(
+                port,
+                LOGIN_WAIT,
+                &gate,
+                |url| {
+                    let _ = json::print_line(&value!({"event": "authorize", "url": url}));
+                },
+                || {
+                    let _ = json::print_line(&value!({"event": "accepted"}));
+                },
+            )
         }
         _ => Err(usage()),
     }
@@ -183,4 +244,38 @@ fn main() -> ExitCode {
         || run(std::env::args().skip(1).collect()),
         json::error_reply,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn cancels(input: &[u8]) -> bool {
+        let gate = Arc::new(auth::Gate::default());
+        watch_control(Cursor::new(input.to_vec()), Arc::clone(&gate))
+            .join()
+            .unwrap();
+        gate.cancelled()
+    }
+
+    #[test]
+    fn only_a_cancel_line_cancels() {
+        assert!(cancels(b"cancel\n"));
+        assert!(cancels(b"noise\nmore\ncancel\n"));
+        assert!(!cancels(b""), "end of input asks nothing");
+        assert!(!cancels(b"cancel"), "an unfinished line asks nothing");
+        assert!(!cancels(b"cancelled\n"));
+        assert!(!cancels(b" cancel\n"));
+        assert!(
+            !cancels(&[b"x".repeat(100), b"cancel\n".to_vec()].concat()),
+            "an overlong line is ignored"
+        );
+        let mut late = b"\n".repeat(MAX_CONTROL);
+        late.extend_from_slice(b"cancel\n");
+        assert!(!cancels(&late), "input past the limit isn't read");
+        let mut last = b"\n".repeat(MAX_CONTROL - 7);
+        last.extend_from_slice(b"cancel\n");
+        assert!(cancels(&last));
+    }
 }

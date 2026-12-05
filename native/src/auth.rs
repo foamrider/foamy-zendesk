@@ -17,6 +17,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use foamy_helper::Failure;
@@ -104,15 +105,16 @@ fn still_stored(failure: Failure) -> Failure {
     }
 }
 
-/// Why the token lock wasn't taken.
+/// Why an account lock was not taken.
 enum NoLock {
-    /// Another helper holds it (it is refreshing the sign-in).
+    /// Another helper holds it.
     Busy,
     /// It can't be taken at all: no runtime directory, or the lock file
     /// can't be created or opened (the detail says why).
     Unavailable(String),
 }
 
+const ACCOUNT_BUSY: &str = "A Zendesk sign-in or sign-out is in progress. Try again.";
 const RENEWING: &str = "Another Zendesk request is renewing the sign-in.";
 
 /// Why a sign-in can't be stored now.
@@ -127,6 +129,48 @@ fn no_login_lock(no: NoLock) -> Failure {
             ),
         ),
     }
+}
+
+/// Decides between Cancel and the browser's answer for one sign-in: the
+/// first to settle it wins, so a Cancel that crosses the browser's answer
+/// has one outcome. Before the answer is accepted, Cancel stops the sign-in
+/// (`CANCELLED`) and the code is never exchanged; after, Cancel changes
+/// nothing and the sign-in is stored (and the pair it replaces revoked)
+/// within its usual deadlines.
+#[derive(Default)]
+pub struct Gate(AtomicU8);
+
+const OPEN: u8 = 0;
+const ACCEPTED: u8 = 1;
+const CANCELLED: u8 = 2;
+
+impl Gate {
+    /// Asks to cancel: true when the sign-in is cancelled (now or before),
+    /// false when the browser's answer was accepted first.
+    pub fn cancel(&self) -> bool {
+        match self
+            .0
+            .compare_exchange(OPEN, CANCELLED, Ordering::SeqCst, Ordering::SeqCst)
+        {
+            Ok(_) => true,
+            Err(now) => now == CANCELLED,
+        }
+    }
+
+    /// Takes the browser's answer: false when Cancel came first.
+    fn accept(&self) -> bool {
+        self.0
+            .compare_exchange(OPEN, ACCEPTED, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CANCELLED
+    }
+}
+
+fn cancelled() -> Failure {
+    Failure::coded("CANCELLED", "Sign-in was cancelled.")
 }
 
 /// Whether two records hold the same token pair.
@@ -238,16 +282,18 @@ impl Account<'_> {
     /// A new pair the keyring doesn't take is revoked: `EXPIRED`.
     fn refresh(&self, old: &Value) -> Result<Value, Failure> {
         let refresh = text(old, "refresh_token").ok_or_else(expired)?;
-        let _lock = self.token_lock(REFRESH_WAIT).map_err(|no| match no {
-            NoLock::Busy => Failure::coded("BUSY", RENEWING),
-            NoLock::Unavailable(detail) => Failure::coded(
-                "LOCK_UNAVAILABLE",
-                crate::text::message(
-                    "Can't renew the Zendesk sign-in: its lock file can't be used (%1).",
-                    &[&detail],
+        let _lock = self
+            .lock("token.lock", REFRESH_WAIT)
+            .map_err(|no| match no {
+                NoLock::Busy => Failure::coded("BUSY", RENEWING),
+                NoLock::Unavailable(detail) => Failure::coded(
+                    "LOCK_UNAVAILABLE",
+                    crate::text::message(
+                        "Can't renew the Zendesk sign-in: its lock file can't be used (%1).",
+                        &[&detail],
+                    ),
                 ),
-            ),
-        })?;
+            })?;
         match self.stored()? {
             // Signed out since `old` was read: don't sign in again.
             None => return Err(not_signed_in()),
@@ -378,7 +424,7 @@ impl Account<'_> {
     /// while the keyring still holds its pair. False when signed out
     /// meanwhile; a busy or unusable lock or a newer pair just skips the save.
     fn save_user(&self, record: &Value) -> Result<bool, Failure> {
-        let Ok(_lock) = self.token_lock(REFRESH_WAIT) else {
+        let Ok(_lock) = self.lock("token.lock", REFRESH_WAIT) else {
             return Ok(true);
         };
         match self.stored()? {
@@ -406,7 +452,15 @@ impl Account<'_> {
     /// A locked keyring (`KEYRING_LOCKED`) keeps the pair: unread, it is
     /// neither removed nor revoked.
     fn logout_within(&self, wait: Duration) -> Result<Value, Failure> {
-        let lock = self.token_lock(wait);
+        // A browser login can still store even when token.lock is free.
+        // Keep login.lock until revocation finishes, as login itself does.
+        let started = Instant::now();
+        let login = self.lock("login.lock", wait);
+        if matches!(login, Err(NoLock::Busy)) {
+            return Err(Failure::coded("BUSY", ACCOUNT_BUSY));
+        }
+        // Both locks share the original sign-out wait budget.
+        let lock = self.lock("token.lock", wait.saturating_sub(started.elapsed()));
         // Read under the lock: what a refresh just stored is what goes.
         let record = self.stored().map_err(still_stored)?;
         let cleared = self.vault.delete().map_err(still_stored);
@@ -415,7 +469,7 @@ impl Account<'_> {
             self.revoke(record);
         }
         cleared?;
-        match held {
+        match login.and(held) {
             Ok(()) => Ok(signed_out()),
             Err(NoLock::Busy) => Err(Failure::coded(
                 "BUSY",
@@ -438,34 +492,30 @@ impl Account<'_> {
     /// lock the browser isn't opened (`LOCK_UNAVAILABLE`). A new pair that
     /// isn't stored (users/me fails, or the keyring refuses it) is revoked,
     /// and so is a stored pair the new one replaces.
+    ///
+    /// `gate` decides between Cancel and the browser (see [`Gate`]):
+    /// cancelled before the browser's answer is accepted, the sign-in is
+    /// `CANCELLED`; once it is accepted, `accepted` is called and the sign-in
+    /// finishes whatever Cancel asks.
     pub fn login(
         &self,
         port: u16,
         wait: Duration,
+        gate: &Gate,
         authorize: impl FnOnce(&str),
+        accepted: impl FnOnce(),
     ) -> Result<Value, Failure> {
-        // Fail before the browser rather than after it. Held is fine: a
-        // refresh in flight; it is waited for before storing.
-        if let Err(no @ NoLock::Unavailable(_)) = self.token_lock(Duration::ZERO) {
+        // Register before opening the browser. Refreshes need only token.lock
+        // and may proceed throughout the browser wait.
+        let _login = self
+            .lock("login.lock", Duration::ZERO)
+            .map_err(|no| match no {
+                NoLock::Busy => Failure::coded("BUSY", ACCOUNT_BUSY),
+                no => no_login_lock(no),
+            })?;
+        if let Err(no @ NoLock::Unavailable(_)) = self.lock("token.lock", Duration::ZERO) {
             return Err(no_login_lock(no));
         }
-        // Held by another helper: one browser sign-in at a time. Can't be
-        // used (rare, the token lock just worked): go on without it, two
-        // listeners still can't share the port.
-        let lock = self
-            .locks
-            .as_ref()
-            .map(|dir| FileLock::try_exclusive(&dir.join("login.lock")));
-        let _lock = match lock {
-            Ok(Ok(None)) => {
-                return Err(Failure::coded(
-                    "BUSY",
-                    "A Zendesk sign-in is already waiting in the browser.",
-                ));
-            }
-            Ok(Ok(Some(lock))) => Some(lock),
-            Ok(Err(_)) | Err(_) => None,
-        };
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|error| {
             if error.kind() == ErrorKind::AddrInUse {
                 Failure::coded(
@@ -479,6 +529,10 @@ impl Account<'_> {
         let verifier = oauth::base64url(&random(32)?);
         let state = oauth::base64url(&random(16)?);
         let redirect = oauth::redirect_uri(port);
+        // Cancelled before the browser was asked: don't open it.
+        if gate.cancelled() {
+            return Err(cancelled());
+        }
         authorize(
             &Authorize {
                 base: &self.client.base,
@@ -489,10 +543,13 @@ impl Account<'_> {
             }
             .url(),
         );
-        let code = wait_for_code(&listener, &state, Instant::now() + wait)?;
+        let code = wait_for_code(&listener, &state, Instant::now() + wait, gate)?;
         drop(listener);
+        accepted();
         // Not exchanged without the lock, so no tokens are left unstored.
-        let _token_lock = self.token_lock(REFRESH_WAIT).map_err(no_login_lock)?;
+        let _token_lock = self
+            .lock("token.lock", REFRESH_WAIT)
+            .map_err(no_login_lock)?;
         // The pair this sign-in replaces. Read before the exchange, so a slow
         // keyring adds no time between getting the new pair and storing it.
         // Best effort: a keyring that can't be read now leaves it unrevoked.
@@ -540,15 +597,15 @@ impl Account<'_> {
 }
 
 impl Account<'_> {
-    /// The token lock, waiting at most `wait`: `Busy` while another helper
+    /// The named account lock, waiting at most `wait`: `Busy` while another helper
     /// still holds it, `Unavailable` when there is no lock directory or the
     /// lock file can't be used. Never "go on without it".
-    fn token_lock(&self, wait: Duration) -> Result<FileLock, NoLock> {
+    fn lock(&self, name: &str, wait: Duration) -> Result<FileLock, NoLock> {
         let dir = self
             .locks
             .as_ref()
             .map_err(|detail| NoLock::Unavailable(detail.clone()))?;
-        match FileLock::exclusive_within(&dir.join("token.lock"), wait) {
+        match FileLock::exclusive_within(&dir.join(name), wait) {
             Ok(Some(lock)) => Ok(lock),
             Ok(None) => Err(NoLock::Busy),
             Err(error) => Err(NoLock::Unavailable(error.to_string())),
@@ -583,8 +640,9 @@ fn page(status: &str, title: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Reads one request head (bounded in size and time) and answers it.
-fn handle(stream: TcpStream, state: &str) -> Option<Result<String, Failure>> {
+/// Reads one request head (bounded in size and time) and answers it. The
+/// browser's answer for this sign-in settles `gate`, unless Cancel did first.
+fn handle(stream: TcpStream, state: &str, gate: &Gate) -> Option<Result<String, Failure>> {
     let mut stream = DeadlineStream::new(stream, Instant::now() + Duration::from_secs(5));
     let mut head = Vec::new();
     let mut buffer = [0u8; 1024];
@@ -595,6 +653,18 @@ fn handle(stream: TcpStream, state: &str) -> Option<Result<String, Failure>> {
         }
     }
     let (reply, outcome) = match oauth::parse_callback(&String::from_utf8_lossy(&head)) {
+        Callback::Code { state: got, .. } | Callback::Denied { state: got, .. }
+            if got == state && !gate.accept() =>
+        {
+            (
+                page(
+                    "200 OK",
+                    "Sign-in cancelled",
+                    "The sign-in was cancelled on the desktop. You can close this tab.",
+                ),
+                Some(Err(cancelled())),
+            )
+        }
         Callback::Code { code, state: got } if got == state => (
             page(
                 "200 OK",
@@ -634,19 +704,25 @@ fn handle(stream: TcpStream, state: &str) -> Option<Result<String, Failure>> {
     outcome
 }
 
+/// Waits for the browser's answer. Cancel is seen within one 50 ms poll,
+/// or once a request being read (at most 5 seconds) is answered.
 fn wait_for_code(
     listener: &TcpListener,
     state: &str,
     deadline: Instant,
+    gate: &Gate,
 ) -> Result<String, Failure> {
     listener
         .set_nonblocking(true)
         .map_err(|error| Failure::coded("INTERNAL", error.to_string()))?;
     loop {
+        if gate.cancelled() {
+            return Err(cancelled());
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                if let Some(outcome) = handle(stream, state) {
+                if let Some(outcome) = handle(stream, state, gate) {
                     return outcome;
                 }
             }
@@ -811,24 +887,30 @@ mod tests {
         let port = free_port();
         let mut challenge = String::new();
         let result = account(&base, &vault)
-            .login(port, Duration::from_secs(10), |url| {
-                assert!(url.starts_with(&format!("{base}/oauth/authorizations/new?")));
-                assert_eq!(query(url, "code_challenge_method"), "S256");
-                let state = query(url, "state");
-                challenge = query(url, "code_challenge");
-                std::thread::spawn(move || {
-                    // A stray request and a stale tab first: both refused, the wait goes on.
-                    assert!(browser(port, "/favicon.ico".into()).starts_with("HTTP/1.1 404"));
-                    assert!(
-                        browser(port, "/callback?code=old&state=stale".into())
-                            .starts_with("HTTP/1.1 400")
-                    );
-                    assert!(
-                        browser(port, format!("/callback?code=C1&state={state}"))
-                            .contains("Signed in to Zendesk")
-                    );
-                });
-            })
+            .login(
+                port,
+                Duration::from_secs(10),
+                &Gate::default(),
+                |url| {
+                    assert!(url.starts_with(&format!("{base}/oauth/authorizations/new?")));
+                    assert_eq!(query(url, "code_challenge_method"), "S256");
+                    let state = query(url, "state");
+                    challenge = query(url, "code_challenge");
+                    std::thread::spawn(move || {
+                        // A stray request and a stale tab first: both refused, the wait goes on.
+                        assert!(browser(port, "/favicon.ico".into()).starts_with("HTTP/1.1 404"));
+                        assert!(
+                            browser(port, "/callback?code=old&state=stale".into())
+                                .starts_with("HTTP/1.1 400")
+                        );
+                        assert!(
+                            browser(port, format!("/callback?code=C1&state={state}"))
+                                .contains("Signed in to Zendesk")
+                        );
+                    });
+                },
+                || {},
+            )
             .unwrap();
         assert_eq!(result["state"], "signed_in");
         assert_eq!(result["user"]["name"], "Alex");
@@ -881,12 +963,18 @@ mod tests {
         vault.read_only.store(true, Ordering::SeqCst);
         let port = free_port();
         let failure = account(&base, &vault)
-            .login(port, Duration::from_secs(10), |url| {
-                let state = query(url, "state");
-                std::thread::spawn(move || {
-                    browser(port, format!("/callback?code=C1&state={state}"))
-                });
-            })
+            .login(
+                port,
+                Duration::from_secs(10),
+                &Gate::default(),
+                |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?code=C1&state={state}"))
+                    });
+                },
+                || {},
+            )
             .unwrap_err();
         assert_eq!(failure.code, "KEYRING_UNAVAILABLE");
         assert_eq!(revoked(&seen), ["Bearer A1"]);
@@ -910,12 +998,18 @@ mod tests {
             let vault = Memory::default();
             let port = free_port();
             let failure = account(&base, &vault)
-                .login(port, Duration::from_secs(10), |url| {
-                    let state = query(url, "state");
-                    std::thread::spawn(move || {
-                        browser(port, format!("/callback?code=C1&state={state}"))
-                    });
-                })
+                .login(
+                    port,
+                    Duration::from_secs(10),
+                    &Gate::default(),
+                    |url| {
+                        let state = query(url, "state");
+                        std::thread::spawn(move || {
+                            browser(port, format!("/callback?code=C1&state={state}"))
+                        });
+                    },
+                    || {},
+                )
                 .unwrap_err();
             assert_eq!(failure.code, code, "HTTP {status}");
             assert_eq!(revoked(&seen), ["Bearer A1"], "HTTP {status}");
@@ -964,12 +1058,18 @@ mod tests {
                 .unwrap();
             vault.read_only.store(read_only, Ordering::SeqCst);
             let port = free_port();
-            let answer = account(&base, &vault).login(port, Duration::from_secs(10), |url| {
-                let state = query(url, "state");
-                std::thread::spawn(move || {
-                    browser(port, format!("/callback?code=C1&state={state}"))
-                });
-            });
+            let answer = account(&base, &vault).login(
+                port,
+                Duration::from_secs(10),
+                &Gate::default(),
+                |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?code=C1&state={state}"))
+                    });
+                },
+                || {},
+            );
             match answer {
                 Ok(reply) => assert_eq!(reply["state"], result, "{case}"),
                 Err(failure) => assert_eq!(failure.code, result, "{case}"),
@@ -986,12 +1086,18 @@ mod tests {
         let vault = Memory::default();
         let port = free_port();
         let failure = account(&base, &vault)
-            .login(port, Duration::from_secs(10), |url| {
-                let state = query(url, "state");
-                std::thread::spawn(move || {
-                    browser(port, format!("/callback?error=access_denied&state={state}"))
-                });
-            })
+            .login(
+                port,
+                Duration::from_secs(10),
+                &Gate::default(),
+                |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?error=access_denied&state={state}"))
+                    });
+                },
+                || {},
+            )
             .unwrap_err();
         assert_eq!(failure.code, "ACCESS_DENIED");
         assert!(vault.get().unwrap().is_none());
@@ -1002,9 +1108,238 @@ mod tests {
         let (base, _) = fake(Box::new(|_, _, _| (500, json!({}))));
         let vault = Memory::default();
         let failure = account(&base, &vault)
-            .login(free_port(), Duration::from_millis(200), |_| {})
+            .login(
+                free_port(),
+                Duration::from_millis(200),
+                &Gate::default(),
+                |_| {},
+                || {},
+            )
             .unwrap_err();
         assert_eq!(failure.code, "TIMEOUT");
+    }
+
+    /// Cancel while the browser is open: the helper stops within a poll,
+    /// asks Zendesk nothing, stores nothing and stops listening.
+    #[test]
+    fn a_login_cancelled_while_it_waits_stops_without_asking_zendesk() {
+        let (base, seen) = fake(Box::new(|_, _, _| (500, json!({}))));
+        let vault = Memory::default();
+        let port = free_port();
+        let gate = Gate::default();
+        let started = Instant::now();
+        let failure = account(&base, &vault)
+            .login(
+                port,
+                Duration::from_secs(10),
+                &gate,
+                |_| assert!(gate.cancel(), "nothing was accepted yet"),
+                || panic!("a cancelled sign-in is never accepted"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "CANCELLED");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(vault.held().is_none());
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    /// Cancelled before the listener is up: the browser is never opened.
+    #[test]
+    fn a_login_cancelled_before_it_starts_does_not_open_the_browser() {
+        let vault = Memory::default();
+        let gate = Gate::default();
+        assert!(gate.cancel());
+        let failure = account("http://127.0.0.1:1", &vault)
+            .login(
+                free_port(),
+                Duration::from_secs(10),
+                &gate,
+                |_| panic!("the browser was opened"),
+                || panic!("accepted"),
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "CANCELLED");
+    }
+
+    /// Cancel and the browser's answer cross: whichever settles the gate
+    /// first wins. The browser's answer after Cancel is refused and its
+    /// code never exchanged; Cancel after the answer changes nothing.
+    #[test]
+    fn cancel_and_the_browser_s_answer_have_one_winner() {
+        for (case, callback) in [
+            ("code", "/callback?code=C1&state=S1"),
+            ("denied", "/callback?error=access_denied&state=S1"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let tab = std::thread::spawn(move || browser(port, callback.into()));
+            let (stream, _) = listener.accept().unwrap();
+            let gate = Gate::default();
+            assert!(gate.cancel());
+            let outcome = handle(stream, "S1", &gate).unwrap();
+            assert_eq!(outcome.unwrap_err().code, "CANCELLED", "{case}");
+            assert!(tab.join().unwrap().contains("Sign-in cancelled"), "{case}");
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tab = std::thread::spawn(move || browser(port, "/callback?code=C1&state=S1".into()));
+        let (stream, _) = listener.accept().unwrap();
+        let gate = Gate::default();
+        assert_eq!(handle(stream, "S1", &gate).unwrap().unwrap(), "C1");
+        assert!(tab.join().unwrap().contains("Signed in to Zendesk"));
+        assert!(!gate.cancel(), "the accepted answer wins");
+        // A stale tab settles nothing: Cancel still wins after it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tab = std::thread::spawn(move || browser(port, "/callback?code=C0&state=old".into()));
+        let (stream, _) = listener.accept().unwrap();
+        let gate = Gate::default();
+        assert!(handle(stream, "S1", &gate).is_none());
+        tab.join().unwrap();
+        assert!(gate.cancel());
+    }
+
+    /// Cancel after the browser's answer was accepted: the sign-in is stored
+    /// and the pair it replaces revoked, as without Cancel.
+    #[test]
+    fn a_login_cancelled_after_the_browser_answered_finishes() {
+        let (base, seen) = fake(Box::new(|method, path, _| match (method, path) {
+            ("POST", "/oauth/tokens") => (
+                200,
+                json!({"access_token": "A2", "refresh_token": "R2", "expires_in": 1800}),
+            ),
+            ("GET", "/api/v2/users/me.json") => (
+                200,
+                json!({"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}),
+            ),
+            _ => (204, Value::Null),
+        }));
+        let vault = Memory::default();
+        vault
+            .put(&json!({"access_token": "A1", "refresh_token": "R1"}).to_string())
+            .unwrap();
+        let port = free_port();
+        let gate = Gate::default();
+        let reply = account(&base, &vault)
+            .login(
+                port,
+                Duration::from_secs(10),
+                &gate,
+                |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?code=C1&state={state}"))
+                    });
+                },
+                || assert!(!gate.cancel(), "Cancel after the answer changes nothing"),
+            )
+            .unwrap();
+        assert_eq!(reply["state"], "signed_in");
+        let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+        assert_eq!(stored["access_token"], "A2");
+        assert_eq!(revoked(&seen), ["Bearer A1"]);
+    }
+
+    #[test]
+    fn sign_out_cannot_succeed_between_callback_acceptance_and_the_token_lock() {
+        let (base, seen) = fake(Box::new(|method, _, _| match method {
+            "POST" => (200, json!({"access_token": "NEW", "refresh_token": "R2"})),
+            "GET" => (200, json!({"user": {"id": 7, "name": "Alex"}})),
+            _ => (204, Value::Null),
+        }));
+        let dir = Dir(lock_dir("accepted-signout"));
+        let vault = Memory::default();
+        let old = json!({"access_token": "OLD", "refresh_token": "R1"}).to_string();
+        vault.put(&old).unwrap();
+        let login = locked(&base, &vault, &dir.0);
+        let other = locked(&base, &vault, &dir.0);
+        let port = free_port();
+        let reply = login.login(
+            port,
+            Duration::from_secs(5),
+            &Gate::default(),
+            |url| {
+                let state = query(url, "state");
+                std::thread::spawn(move || {
+                    browser(port, format!("/callback?code=C1&state={state}"))
+                });
+            },
+            || {
+                let failure = other
+                    .logout_within(Duration::ZERO)
+                    .expect_err("an accepted login can still store its pair after this sign-out");
+                assert_eq!(failure.code, "BUSY");
+                assert_eq!(vault.held().as_deref(), Some(old.as_str()));
+            },
+        );
+        assert_eq!(reply.unwrap()["state"], "signed_in");
+        assert_eq!(other.status().unwrap()["state"], "signed_in");
+        assert_eq!(revoked(&seen), ["Bearer OLD"]);
+        assert_eq!(other.logout().unwrap()["state"], "signed_out");
+        assert_eq!(other.status().unwrap()["state"], "signed_out");
+        assert_eq!(revoked(&seen), ["Bearer OLD", "Bearer NEW"]);
+    }
+
+    #[test]
+    fn login_cannot_open_a_browser_during_sign_out() {
+        let hold = Hold::new();
+        let held = Arc::clone(&hold);
+        let (base, seen) = fake(Box::new(move |_, _, _| {
+            held.pause();
+            (204, Value::Null)
+        }));
+        let dir = Dir(lock_dir("signout-first"));
+        let vault = Memory::default();
+        vault
+            .put(&json!({"access_token": "OLD"}).to_string())
+            .unwrap();
+        let overlap = locked(&base, &vault, &dir.0);
+        let (logout, failure) = std::thread::scope(|scope| {
+            let logout = scope.spawn(|| locked(&base, &vault, &dir.0).logout());
+            hold.entered.wait();
+            let gate = Gate::default();
+            let login = overlap.login(
+                free_port(),
+                Duration::ZERO,
+                &gate,
+                |_| {
+                    gate.cancel();
+                },
+                || {},
+            );
+            hold.released.wait();
+            (logout.join().unwrap(), login.unwrap_err())
+        });
+        assert_eq!(
+            failure.code, "BUSY",
+            "sign-out already owns the account change"
+        );
+        assert_eq!(logout.unwrap()["state"], "signed_out");
+        assert_eq!(overlap.status().unwrap()["state"], "signed_out");
+        assert_eq!(revoked(&seen), ["Bearer OLD"]);
+    }
+
+    #[test]
+    fn an_unusable_login_lock_refuses_login_and_prevents_confirmed_sign_out() {
+        let dir = Dir(lock_dir("broken-login-lock"));
+        std::fs::create_dir(dir.0.join("login.lock")).unwrap();
+        let vault = Memory::default();
+        let helper = locked("http://127.0.0.1:1", &vault, &dir.0);
+        let gate = Gate::default();
+        let failure = helper
+            .login(
+                free_port(),
+                Duration::ZERO,
+                &gate,
+                |_| {
+                    gate.cancel();
+                },
+                || {},
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "LOCK_UNAVAILABLE");
+        assert_eq!(helper.logout().unwrap_err().code, "LOCK_UNAVAILABLE");
     }
 
     #[test]
@@ -1016,7 +1351,13 @@ mod tests {
         let mut second = account("http://127.0.0.1:1", &vault);
         second.locks = Ok(dir.clone());
         let failure = second
-            .login(free_port(), Duration::from_secs(1), |_| {})
+            .login(
+                free_port(),
+                Duration::from_secs(1),
+                &Gate::default(),
+                |_| {},
+                || {},
+            )
             .unwrap_err();
         assert_eq!(failure.code, "BUSY");
         drop(held);
@@ -1030,7 +1371,13 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         let vault = Memory::default();
         let failure = account(&base, &vault)
-            .login(port, Duration::from_secs(1), |_| {})
+            .login(
+                port,
+                Duration::from_secs(1),
+                &Gate::default(),
+                |_| {},
+                || {},
+            )
             .unwrap_err();
         assert_eq!(failure.code, "PORT_IN_USE");
     }
@@ -2143,7 +2490,13 @@ mod tests {
             let vault = Memory::default();
             let mut opened = false;
             let failure = without_locks(&base, &vault, locks)
-                .login(free_port(), Duration::from_secs(1), |_| opened = true)
+                .login(
+                    free_port(),
+                    Duration::from_secs(1),
+                    &Gate::default(),
+                    |_| opened = true,
+                    || {},
+                )
                 .unwrap_err();
             assert_eq!(failure.code, "LOCK_UNAVAILABLE", "{what}");
             assert!(!opened, "{what}");
@@ -2183,12 +2536,18 @@ mod tests {
         };
         let port = free_port();
         let reply = acc
-            .login(port, Duration::from_secs(5), |url| {
-                let state = query(url, "state");
-                std::thread::spawn(move || {
-                    browser(port, format!("/callback?code=c1&state={state}"));
-                });
-            })
+            .login(
+                port,
+                Duration::from_secs(5),
+                &Gate::default(),
+                |url| {
+                    let state = query(url, "state");
+                    std::thread::spawn(move || {
+                        browser(port, format!("/callback?code=c1&state={state}"));
+                    });
+                },
+                || {},
+            )
             .unwrap();
         let expected_name = format!("{}…", "N".repeat(256));
         let expected_email = format!("{}…", "e".repeat(256));
