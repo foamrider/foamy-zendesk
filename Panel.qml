@@ -24,6 +24,8 @@ Ui.Panel {
       ZendeskAccount.leaveEntry(entryQueue, root)
     entryQueue = moduleName ? ZendeskAccount.joinEntry(root) : null
   }
+  onSettingsChanged: if (entryQueue)
+    entryQueue.observe(root)
   onModuleNameChanged: joinEntry()
   Component.onDestruction: if (entryQueue)
     ZendeskAccount.leaveEntry(entryQueue, root)

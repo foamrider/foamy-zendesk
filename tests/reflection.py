@@ -102,11 +102,27 @@ ShellRoot {
     a.prefs.reflectTimeoutMs = 200
     b.prefs.reflectTimeoutMs = 200
     switch (Quickshell.env("REFLECTION_CASE")) {
+    case "host-first": newerHost(); break
+    case "after-confirm": case "newer-survivor": edit(a, "connection", {zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"}, () => {
+      a.settings = latest
+      if (Quickshell.env("REFLECTION_CASE") === "after-confirm") b.settings = latest
+      until(() => !editor.busy && !account.busy, newerHost, "the writer confirmed the prior save")
+    }); break
     case "handoff": edit(a, "connection", desired, handoff); break
     case "replacement": case "replacement-connection": edit(a, "connection", desired, replacePending); break
     case "port": invalidPort("80"); break
     default: edit(a, "connection", desired, ordinary)
     }
+  }
+  function newerHost() {
+    b.settings = Object.assign({}, old, desired, {future: 73})
+    first.active = false
+    until(() => b.prefs.bar === barB && !account.busy, () => {
+      page(b).saveRequested("hideRead", true)
+      check(same(latest, desired) && latest.future === 73 && latest.hideRead, "unrelated save overwrote newer host connection")
+      account.signIn()
+      until(() => !account.busy, done, "sign-in after external host update settled")
+    }, "the updated monitor owns the entry")
   }
   function handoff() {
     a.settings = latest
@@ -245,10 +261,14 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     (staged / "bin/settings-editor.py").write_text(EDITOR)
     old = ("--address", "old", "--client-id", "first")
     new = ("--address", "next", "--client-id", "second")
+    prior = ("--address", "prior", "--client-id", "third")
     failed = False
     for scenario, expected_login, allowed in (
         ("immediate", [list(new) + ["--port", "48991"]], {old, new}),
         ("delayed", [list(new) + ["--port", "48991"]], {old, new}),
+        ("host-first", [list(new) + ["--port", "48002"]], {old, new}),
+        ("after-confirm", [list(new) + ["--port", "48002"]], {old, new, prior}),
+        ("newer-survivor", [list(new) + ["--port", "48002"]], {old, new, prior}),
         ("handoff", [list(new) + ["--port", "48002"]], {old, new}),
         ("replacement", [], {old}),
         ("replacement-connection", [], {old}),
