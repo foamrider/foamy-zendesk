@@ -678,25 +678,15 @@ PanelKeyCatcher {
           height: 44
           radius: 22
           color: Qt.alpha(emptyState.tone, 0.14)
-          FoamyIcon {
-            id: emptyIcon
+          FoamyBusyIcon {
             objectName: "emptyIcon"
             anchors.centerIn: parent
             width: 22
             height: 22
-            name: emptyState.iconName
+            idleName: emptyState.iconName
+            spinning: root.active && (emptyState.kind === "checking" || (emptyState.kind === "loading" && TicketStore.loading))
             // Measured on the tinted disc it is drawn on.
             color: FoamyPalette.onSurface(emptyState.tone, Qt.tint(FoamyPalette.background, emptyDisc.color))
-            // Turns while the sign-in is checked or the first inbox is being
-            // fetched, like the footer's Refresh.
-            RotationAnimation on rotation {
-              running: (emptyState.kind === "checking" || (emptyState.kind === "loading" && TicketStore.loading)) && emptyState.visible && root.active && !FoamyMotion.reduceMotion
-              from: 0
-              to: 360
-              duration: FoamyMotion.spin
-              loops: Animation.Infinite
-              onStopped: emptyIcon.rotation = 0
-            }
           }
         }
         PlainText {
