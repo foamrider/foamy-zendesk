@@ -11,6 +11,18 @@ function validPort(value) {
 
 var connectionKeys = ["zendeskAddress", "oauthClientId", "oauthPort"]
 var defaultPort = 47823
+function redirectPort(raw) {
+  if (raw === undefined || raw === "") return defaultPort
+  return validPort(raw) ? Number(raw) : 0
+}
+
+// Keep a short stored port visible for repair. A malformed value that cannot
+// safely travel as field text still needs a nonempty draft so Clear is a change.
+function editorPort(raw) {
+  if (raw === undefined || raw === "") return ""
+  return typeof raw === "string" && /^[0-9]{1,5}$/.test(raw) ? raw : "?"
+}
+
 var refreshChoices = [60, 120, 300, 600, 900]
 
 var fields = [

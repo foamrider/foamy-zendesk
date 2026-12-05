@@ -98,7 +98,7 @@ class Widgets(unittest.TestCase):
                 self.assertEqual(field.get_accessible_role(), self.Gtk.AccessibleRole.TEXT_BOX)
             self.assertEqual(client.get_text(), "demo_client")
             self.assertEqual(port.get_placeholder_text(), "47823")
-            self.assertEqual(port.get_text(), "65536")
+            self.assertEqual(port.get_text(), "80")
             save = self.button(window, "_Save")
             save.emit("clicked")
             self.assertTrue(window.get_visible())
@@ -129,7 +129,7 @@ class Widgets(unittest.TestCase):
             )
             save.emit("clicked")
 
-        output = self.run_window("connection", {"oauthClientId": "demo_client", "oauthPort": "65536"}, interact)
+        output = self.run_window("connection", {"oauthClientId": "demo_client", "oauthPort": "80"}, interact)
         self.assertEqual(len(output.splitlines()), 1)
         self.assertEqual(json.loads(output), {"zendeskAddress": "example.zendesk.com", "oauthPort": "65535"})
 

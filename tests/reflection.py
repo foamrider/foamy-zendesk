@@ -13,13 +13,19 @@ sys.path.insert(0, str(kit / "preview"))
 import harness
 
 EDITOR = """
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 request = json.loads(sys.stdin.readline())
 out = Path(os.environ["FOAMY_OUT"])
 with (out / "opened").open("a") as log:
     print(json.dumps(request), file=log)
 wanted = json.loads((out / "draft").read_text())
+if (out / "hold-draft").exists():
+    deadline = time.monotonic() + 5
+    while not (out / "release").exists():
+        if time.monotonic() >= deadline:
+            sys.exit(1)
+        time.sleep(0.01)
 print(json.dumps({k: v for k, v in wanted.items() if v != request["values"][k]}))
 """
 
@@ -44,6 +50,8 @@ ShellRoot {
   readonly property var old: ({ zendeskAddress: "old", oauthClientId: "first", oauthPort: "48991", future: 42 })
   readonly property var desired: ({ zendeskAddress: "next", oauthClientId: "second", oauthPort: "48002" })
   readonly property var retried: Object.assign({}, desired, {oauthPort: old.oauthPort})
+  readonly property var a: first.item
+  readonly property var b: second.item
   property var latest: old
   property int writes: 0
   property bool reflectRetry: false
@@ -61,11 +69,13 @@ ShellRoot {
   FloatingWindow {
     implicitWidth: 1600; implicitHeight: 1000
     ScreenSim {}
-    Plugin.Panel { id: a; width: 40; height: 26; x: 20; bar: barA; moduleName: "foamy.zendesk" }
-    Plugin.Panel { id: b; width: 40; height: 26; x: 100; bar: barB; moduleName: "foamy.zendesk" }
+    Loader { id: first; x: 20; sourceComponent: Plugin.Panel { width: 40; height: 26; bar: barA; moduleName: "foamy.zendesk"; settings: shell.old } }
+    Loader { id: second; active: false; x: 100; sourceComponent: Plugin.Panel { width: 40; height: 26; bar: barB; moduleName: "foamy.zendesk"; settings: shell.old } }
   }
   FoamyWait { id: wait; interval: 10 }
   FileView { id: draft; path: Quickshell.env("FOAMY_OUT") + "/draft"; blockWrites: true; printErrors: false }
+  FileView { id: hold; path: Quickshell.env("FOAMY_OUT") + "/hold-draft"; blockWrites: true; printErrors: false }
+  FileView { id: release; path: Quickshell.env("FOAMY_OUT") + "/release"; blockWrites: true; printErrors: false }
   function check(ok, message) { if (!ok) console.log("FOAMY FAIL " + message) }
   function until(condition, next, label) {
     wait.waitFor(condition, 3000, ok => { if (ok) next(); else Qt.quit() }, label)
@@ -85,13 +95,72 @@ ShellRoot {
   }
   Component.onCompleted: {
     account.helperCommand = args => ["reflection-helper"].concat(args)
-    a.settings = old; b.settings = old
+    second.active = true
     until(() => !account.busy && account.state === "signed_out", start, "initial status settled")
   }
   function start() {
     a.prefs.reflectTimeoutMs = 200
     b.prefs.reflectTimeoutMs = 200
-    edit(a, "connection", desired, ordinary)
+    switch (Quickshell.env("REFLECTION_CASE")) {
+    case "handoff": edit(a, "connection", desired, handoff); break
+    case "replacement": case "replacement-connection": edit(a, "connection", desired, replacePending); break
+    case "port": invalidPort("80"); break
+    default: edit(a, "connection", desired, ordinary)
+    }
+  }
+  function handoff() {
+    a.settings = latest
+    until(() => !editor.busy && !account.busy && account.address === desired.zendeskAddress, () => {
+      b.settings = Object.assign({}, old, {future: 73, notify: "all"})
+      // Request login behind an in-flight status check before the writer leaves.
+      account.check()
+      account.signIn()
+      first.active = false
+      until(() => b.prefs.bar === barB, () => {
+        check(account.address === desired.zendeskAddress && account.clientId === desired.oauthClientId && account.port === 48002,
+              "leader removal rolled back the confirmed account")
+        check(!page(b).settingsPage.connectionReady, "lagging monitor enabled OAuth")
+        account.signIn()
+        page(b).saveRequested("hideRead", true)
+        check(same(latest, desired) && latest.notify === "all" && latest.future === 73 && latest.hideRead,
+              "handoff write lost the confirmed tuple or independent settings")
+        until(() => !account.busy, () => {
+          b.settings = Object.assign({}, latest, desired)
+          until(() => !account.busy && page(b).settingsPage.connectionReady, () => {
+            account.signIn()
+            until(() => !account.busy, done, "reconciled OAuth settled")
+          }, "surviving monitor confirmed the tuple")
+        }, "queued OAuth settled during handoff")
+      }, "second monitor owns the entry")
+    }, "first monitor confirmed the tuple")
+  }
+  function replacePending() {
+    until(() => !editor.busy, () => {
+      page(a).saveRequested("hideRead", true)
+      hold.setText("wait")
+      const connection = Quickshell.env("REFLECTION_CASE") === "replacement-connection"
+      draft.setText(JSON.stringify(connection ? {oauthClientId: "retired"} : {scheduleEnabled: true}))
+      const before = writes
+      editor.open(connection ? "connection" : "schedule", a.prefs)
+      first.active = false
+      second.active = false
+      until(() => !account.settingsLeader, () => {
+        first.active = true
+        check(page(a).settingsPage.connectionReady, "the retired draft still blocked replacement OAuth")
+        release.setText("submit")
+        until(() => !editor.busy, () => {
+          check(writes === before && !!editor.error, "old editor wrote its draft to the replacement entry")
+          check(page(a).settingsPage.connectionReady, "stale acceptance blocked the replacement account")
+          page(a).saveRequested("panelWidth", "standard")
+          check(same(latest, old) && !latest.hideRead && !latest.scheduleEnabled,
+                "replacement inherited a removed entry's settings")
+          until(() => !account.busy, done, "replacement status settled")
+        }, "old draft settled")
+      }, "all panels for the original entry disappeared")
+    }, "accepted change timed out before removing the entry")
+  }
+  function done() {
+    console.log("FOAMY DONE reflection"); Qt.quit()
   }
   function ordinary() {
     page(a).saveRequested("hideRead", true)
@@ -108,7 +177,7 @@ ShellRoot {
   }
   function reopen() {
     // Reopen on the other monitor. Keep the displayed port and resubmit the address and client.
-    reflectRetry = Quickshell.env("FOAMY_RETRY_TIMING") === "immediate"
+    reflectRetry = Quickshell.env("REFLECTION_CASE") === "immediate"
     edit(b, "connection", retried, reflectRetry ? confirmedRetry : late)
   }
   function confirmedRetry() {
@@ -139,22 +208,31 @@ ShellRoot {
       check(latest.scheduleEnabled && latest.scheduleMonday === "08:00-16:00", "ordinary save erased the schedule")
       until(() => !editor.busy, () => {
         a.settings = latest; b.settings = latest
-        check(!editor.error, "late schedule reflection clears its timeout"); invalidPort()
+        check(!editor.error, "late schedule reflection clears its timeout"); invalidPort("65536")
       }, "schedule timeout")
     })
   }
-  function invalidPort() {
-    a.settings = Object.assign({}, latest, {oauthPort: "65536"}); b.settings = a.settings
+  function invalidPort(port) {
+    a.settings = Object.assign({}, latest, {oauthPort: port}); b.settings = a.settings
     const view = page(a)
     const section = find(view, "zendeskSection")
     const hint = find(view, "redirectHint")
-    check(!view.settingsPage.connectionReady && !section.info.includes(":65536/") && !hint.text.includes(":65536/"),
+    check(!view.settingsPage.connectionReady && !section.info.includes("/callback") && !hint.text.includes("/callback"),
           "invalid port advertised a callback")
+    account.signIn()
     edit(a, "connection", {oauthPort: ""}, () => {
-      a.settings = latest; b.settings = latest
+      const implicitDefault = Object.assign({}, latest)
+      delete implicitDefault.oauthPort
+      a.settings = port === "80" ? implicitDefault : latest
+      b.settings = latest
       until(() => !editor.busy && !account.busy && view.settingsPage.connectionReady, () => {
         check(account.port === 47823 && find(view, "redirectHint").text.includes(":47823/"), "clearing restores default callback")
-        console.log("FOAMY DONE reflection"); Qt.quit()
+        a.settings = implicitDefault
+        first.active = false
+        until(() => b.prefs.bar === barB, () => {
+          check(page(b).settingsPage.connectionReady, "omitted and empty default port blocked the surviving monitor")
+          done()
+        }, "remaining monitor uses the default port")
       }, "empty port recovers sign-in")
     })
   }
@@ -165,22 +243,36 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     staged = Path(tmp) / "plugin"
     shutil.copytree(plugin, staged, ignore=shutil.ignore_patterns(".git", "target", "__pycache__", ".ruff_cache"))
     (staged / "bin/settings-editor.py").write_text(EDITOR)
-    for timing in ("immediate", "delayed"):
+    old = ("--address", "old", "--client-id", "first")
+    new = ("--address", "next", "--client-id", "second")
+    failed = False
+    for scenario, expected_login, allowed in (
+        ("immediate", [list(new) + ["--port", "48991"]], {old, new}),
+        ("delayed", [list(new) + ["--port", "48991"]], {old, new}),
+        ("handoff", [list(new) + ["--port", "48002"]], {old, new}),
+        ("replacement", [], {old}),
+        ("replacement-connection", [], {old}),
+        ("port", [], {old}),
+    ):
         run = harness.Run(harness.test_host(), SHELL, plugin=staged, fakebin={"reflection-helper": HELPER})
+        run.env["REFLECTION_CASE"] = scenario
         try:
-            run.env["FOAMY_RETRY_TIMING"] = timing
             run.run(timeout=20)
-            opened = [json.loads(line) for line in (run.out / "opened").read_text().splitlines()]
-            expected_draft = {"zendeskAddress": "old", "oauthClientId": "first", "oauthPort": "48991"}
-            if len(opened) < 2 or opened[1]["values"] != expected_draft:
-                sys.exit(f"The reopened editor must receive the values reported by the host ({timing} retry)")
+            if scenario in ("immediate", "delayed"):
+                opened = [json.loads(line) for line in (run.out / "opened").read_text().splitlines()]
+                expected_draft = {"zendeskAddress": "old", "oauthClientId": "first", "oauthPort": "48991"}
+                if len(opened) < 2 or opened[1]["values"] != expected_draft:
+                    sys.exit(f"The reopened editor must receive the values reported by the host ({scenario} retry)")
             calls = [json.loads(line) for line in (run.out / "calls").read_text().splitlines()]
-            logins = [args for args in calls if args[0] == "auth-login"]
-            expected = [["auth-login", "--address", "next", "--client-id", "second", "--port", "48991"]]
+            logins = [args[1:] for args in calls if args[0] == "auth-login"]
             observed = {tuple(args[1:5]) for args in calls}
-            allowed = {("--address", "old", "--client-id", "first"), ("--address", "next", "--client-id", "second")}
-            if not run.ok or logins != expected or observed != allowed or run.host_commands():
-                sys.exit(f"{run.log}\nObserved synthetic helper calls: {calls}")
-            print(f"PASS: {timing} retry uses the host draft and confirmed OAuth helper arguments")
+            # The original account must never be checked again after the first confirmation.
+            rolled_back = scenario == "handoff" and any(tuple(args[1:5]) == old for args in calls[1:])
+            if not run.ok or logins != expected_login or observed != allowed or rolled_back or run.host_commands():
+                print(f"{scenario}: {run.log}\nObserved synthetic helper calls: {calls}", file=sys.stderr)
+                failed = True
+            else:
+                print(f"PASS: {scenario} settings reflection and synthetic OAuth helper")
         finally:
             run.cleanup()
+    sys.exit(int(failed))

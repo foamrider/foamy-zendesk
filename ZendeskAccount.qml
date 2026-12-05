@@ -65,24 +65,51 @@ QtObject {
   property int stateChanges: 0
   onStateChanged: stateChanges++
   readonly property var settingsLeader: FoamyShared.leader("zendesk")
-  readonly property ZendeskPreferences preferences: ZendeskPreferences {
-    bar: account.settingsLeader ? account.settingsLeader.entryBar : null
-    moduleName: account.settingsLeader ? account.settingsLeader.entryName : ""
-    hostSettings: account.settingsLeader ? account.settingsLeader.entrySettings : ({})
-    // A partial host notification cannot start an account check or OAuth.
-    function configureAccount() {
-      if (outstanding.connection)
-        return
-      account.configure({
-        address: Prefs.value(fields, reflected, "zendeskAddress"),
-        clientId: Prefs.value(fields, reflected, "oauthClientId"),
-        port: Number(Prefs.value(fields, reflected, "oauthPort")) || Schema.defaultPort
-      })
-    }
-    onReflectedChanged: configureAccount()
-    onOutstandingChanged: configureAccount()
+  // An entry owns its write queue until its last panel leaves. A later entry
+  // with the same name receives a new queue, including a new editor identity.
+  property var entryQueues: []
+  property Component queueComponent: Component {
+    ZendeskPreferences {}
   }
-  readonly property bool signInBlocked: editor.editingConnection || !!preferences.outstanding.connection
+  function joinEntry(panel) {
+    let queue = entryQueues.find(item => item.moduleName === panel.moduleName)
+    if (!queue) {
+      queue = queueComponent.createObject(account, {
+        moduleName: panel.moduleName
+      })
+      entryQueues = entryQueues.concat([queue])
+    }
+    queue.panels = queue.panels.concat([panel])
+    return queue
+  }
+  function leaveEntry(queue, panel) {
+    queue.removePanel(panel)
+    if (!queue.panels.length) {
+      if (editor.queue === queue) {
+        if (editor.awaiting)
+          editor.stale()
+        editor.queue = null
+      }
+      entryQueues = entryQueues.filter(item => item !== queue)
+      queue.moduleName = ""
+      queue.destroy()
+    }
+  }
+
+  readonly property ZendeskPreferences preferences: settingsLeader ? settingsLeader.entryPreferences : null
+  readonly property var connection: {
+    if (preferences && (preferences.outstanding.connection || preferences.handoff))
+      return null
+    const raw = preferences ? preferences.reflected : ({})
+    return {
+      address: Prefs.value(Schema.fields, raw, "zendeskAddress"),
+      clientId: Prefs.value(Schema.fields, raw, "oauthClientId"),
+      port: Schema.redirectPort(raw.oauthPort)
+    }
+  }
+  onConnectionChanged: if (connection)
+    configure(connection)
+  readonly property bool signInBlocked: (editor.editingConnection && editor.queue !== null) || !!(preferences && (preferences.outstanding.connection || preferences.handoff))
   readonly property SettingsEditor editor: SettingsEditor {
     connectionEditable: !account.signedIn && account.state !== "waiting" && !account.busy
     authRevision: account.stateChanges + account.configurations + account.signOuts
@@ -254,7 +281,10 @@ QtObject {
       return
     if (signInPending) {
       signInPending = false
-      if (configured && state !== "unavailable") {
+      if (signInBlocked) {
+        state = beforeLoginState
+        error = beforeLoginError
+      } else if (configured && state !== "unavailable") {
         if (beforeLoginState === "not_configured") {
           // The previous account's process settled before this account could be checked.
           state = "not_configured"

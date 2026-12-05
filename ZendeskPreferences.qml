@@ -8,13 +8,28 @@ import "Preferences.js" as Schema
 FoamyPrefsQueue {
   id: queue
 
-  property var hostSettings: ({})
+  property var panels: []
+  readonly property var writer: panels[0] || null
+  bar: writer ? writer.bar : null
+  property var hostSettings: writer ? writer.settings : ({})
+  // Keep the confirmed connection while a surviving monitor still reports
+  // an older tuple. Unrelated changes come from the new writer immediately.
+  property var handoff: null
+  function removePanel(panel) {
+    const remaining = panels.filter(other => other !== panel)
+    if (writer === panel && remaining.length && !outstanding.connection && !handoff) {
+      const tuple = {}
+      for (const key of Schema.connectionKeys)
+        tuple[key] = reflected[key]
+      handoff = tuple
+    }
+    panels = remaining
+    reconcile()
+  }
   readonly property var reflected: Prefs.plain(hostSettings)
-  property string acceptedEntry: ""
-  property var accepted: ({})
-  readonly property var outstanding: acceptedEntry === moduleName ? accepted : ({})
+  property var outstanding: ({})
   fields: Schema.fields
-  settings: Object.assign({}, reflected, outstanding.connection, outstanding.schedule)
+  settings: Object.assign({}, reflected, handoff, outstanding.connection, outstanding.schedule)
 
   // On reopening after a timeout, show what the host actually reported so
   // the same edit can be submitted again. Cancel still performs no write.
@@ -35,10 +50,15 @@ FoamyPrefsQueue {
       return false
     const sections = Object.assign({}, outstanding)
     sections[section] = expected
-    acceptedEntry = moduleName
-    accepted = sections
+    outstanding = sections
     reconcile()
     return true
+  }
+
+  function reflectsConnection(tuple) {
+    // The host may omit an empty text field when it sends the entry back.
+    const textValue = value => value === undefined ? "" : value
+    return Schema.connectionKeys.every(key => textValue(reflected[key]) === textValue(tuple[key]))
   }
 
   function reconcile() {
@@ -46,13 +66,17 @@ FoamyPrefsQueue {
     let changed = false
     for (const section of Object.keys(sections)) {
       const expected = sections[section]
-      if (Object.keys(expected).every(key => reflected[key] === expected[key])) {
+      if (section === "connection" ? reflectsConnection(expected) : Object.keys(expected).every(key => reflected[key] === expected[key])) {
+        if (section === "connection")
+          handoff = null
         delete sections[section]
         changed = true
       }
     }
     if (changed)
-      accepted = sections
+      outstanding = sections
+    if (handoff && reflectsConnection(handoff))
+      handoff = null
   }
 
   onReflectedChanged: reconcile()

@@ -1220,8 +1220,9 @@ PanelKeyCatcher {
       }
     }
 
-    readonly property bool connectionReady: !ZendeskAccount.signInBlocked && !root.saving && ZendeskAccount.configured && Schema.validPort(root.pref("oauthPort"))
-    readonly property string redirectUrl: !Schema.validPort(root.pref("oauthPort")) ? "" : "http://127.0.0.1:" + (Number(root.pref("oauthPort")) || Schema.defaultPort) + "/callback"
+    readonly property bool connectionReady: !ZendeskAccount.signInBlocked && !root.saving && ZendeskAccount.configured && redirectPort !== 0
+    readonly property int redirectPort: Schema.redirectPort(root.preferences ? root.preferences.oauthPort : undefined)
+    readonly property string redirectUrl: redirectPort === 0 ? "" : "http://127.0.0.1:" + redirectPort + "/callback"
     readonly property string accountTitle: {
       switch (ZendeskAccount.state) {
       case "checking":

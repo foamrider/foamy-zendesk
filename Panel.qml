@@ -15,7 +15,18 @@ Ui.Panel {
   ipcTarget: "foamy.zendesk"
   manageIpc: false
   readonly property alias popup: popup
-  readonly property ZendeskPreferences prefs: root.moduleName && root.moduleName === ZendeskAccount.preferences.moduleName ? ZendeskAccount.preferences : localPrefs
+  property ZendeskPreferences entryQueue: null
+  readonly property ZendeskPreferences prefs: entryQueue || localPrefs
+  function joinEntry() {
+    if (entryQueue && entryQueue.moduleName === moduleName)
+      return
+    if (entryQueue)
+      ZendeskAccount.leaveEntry(entryQueue, root)
+    entryQueue = moduleName ? ZendeskAccount.joinEntry(root) : null
+  }
+  onModuleNameChanged: joinEntry()
+  Component.onDestruction: if (entryQueue)
+    ZendeskAccount.leaveEntry(entryQueue, root)
   implicitWidth: button.implicitWidth
   implicitHeight: button.implicitHeight
   // Outside the schedule the widget dims, or hides unless its popup is open.
@@ -38,9 +49,7 @@ Ui.Panel {
   // Demand: this popup is open, so the store holds back notifications.
   FoamyMember {
     id: member
-    readonly property alias entryName: root.moduleName
-    readonly property alias entrySettings: root.settings
-    readonly property alias entryBar: root.bar
+    readonly property alias entryPreferences: root.prefs
     scope: "zendesk"
     demanding: root.opened
   }
@@ -62,7 +71,10 @@ Ui.Panel {
       root.pushSettings()
     }
   }
-  Component.onCompleted: pushSettings()
+  Component.onCompleted: {
+    joinEntry()
+    pushSettings()
+  }
 
   function openSettings() {
     root.open()

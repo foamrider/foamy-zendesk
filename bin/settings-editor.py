@@ -42,11 +42,11 @@ SECTIONS = {
                 "oauthPort",
                 "Redirect _port",
                 5,
-                re.compile(r"(?:[0-9]{4,5})?"),
+                re.compile(r"[0-9]{0,5}|[?]"),
                 "Choose a redirect port between 1024 and 65535.",
                 lambda tr: "47823",
                 # The persisted schema accepts out-of-range ports. Show one for correction before Save.
-                valid_draft=lambda port: not port or 1024 <= int(port) <= 65535,
+                valid_draft=lambda port: not port or (port.isdecimal() and 1024 <= int(port) <= 65535),
                 hint=redirect_hint,
             ),
         ),

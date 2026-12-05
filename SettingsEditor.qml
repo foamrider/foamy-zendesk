@@ -36,9 +36,7 @@ QtObject {
     const values = {}
     for (const key of keys) {
       raw[key] = source.editorValue(which, key)
-      // The queue bounds stored values. Keep an out-of-range numeric port
-      // visible so clearing it can save the default and re-enable Sign in.
-      values[key] = Prefs.value(Schema.fields, raw, key)
+      values[key] = key === "oauthPort" ? Schema.editorPort(raw[key]) : Prefs.value(Schema.fields, raw, key)
     }
     original = raw
     initial = values
