@@ -48,7 +48,7 @@ ShellRoot {
   readonly property var account: Plugin.ZendeskAccount
   readonly property var editor: account.editor
   readonly property var old: Object.assign({zendeskAddress:"old", oauthClientId:"first", oauthPort:"48991", future:42},
-                                           scenario.startsWith("publication-") ? {notify:"off"} : {})
+                                           scenario.startsWith("publication-") || scenario.startsWith("coalesced-") ? {notify:"off"} : {})
   readonly property var desired: ({ zendeskAddress: "next", oauthClientId: "second", oauthPort: "48002" })
   readonly property var retried: Object.assign({}, desired, {oauthPort: old.oauthPort})
   readonly property var a: first.item
@@ -127,6 +127,16 @@ ShellRoot {
     case "publication-editor": case "publication-toggle": case "publication-conflict":
     case "publication-survivor": case "publication-coalesced": case "publication-picks": case "publication-timeout": case "publication-toggle-timeout": case "publication-retire":
       publicationRace(); break
+    case "coalesced-pick-return": case "coalesced-editor-return":
+      holdLayout = true
+      reflectRetry = true
+      if (scenario === "coalesced-pick-return") {
+        page(b).saveRequested("notify", "mine")
+        restorePublishedValue()
+      } else {
+        edit(b, "schedule", {scheduleEnabled: true}, restorePublishedValue)
+      }
+      break
     case "late-layout":
       b.settings = Object.assign({}, old, desired)
       edit(a, "connection", desired, delayedLayout); break
@@ -167,6 +177,19 @@ ShellRoot {
     case "port": invalidPort("80"); break
     default: edit(a, "connection", desired, ordinary)
     }
+  }
+  function restorePublishedValue() {
+    check(writes === 1 && (a.settings.notify === "mine" || a.settings.scheduleEnabled),
+          "the writer did not receive its accepted change")
+    stored = old
+    a.settings = old
+    b.settings = old
+    page(b).saveRequested("hideRead", true)
+    check(writes === 2 && stored.hideRead && stored.notify === "off" && !stored.scheduleEnabled,
+          "an unrelated save reapplied a choice the external writer had undone")
+    if (scenario === "coalesced-editor-return")
+      check(!editor.busy && !!editor.error, "the editor did not report the superseding host write")
+    done()
   }
   // The writer sees the new entry while both public PluginBarApi objects still
   // carry the old layout. Release that publication only after the user action.
@@ -517,6 +540,8 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
         ("publication-timeout", [], {old}),
         ("publication-toggle-timeout", [], {old}),
         ("publication-coalesced", [], {old}),
+        ("coalesced-pick-return", [], {old}),
+        ("coalesced-editor-return", [], {old}),
         ("publication-picks", [], {old}),
         ("publication-survivor", [], {old}),
         ("publication-retire", [], {old}),

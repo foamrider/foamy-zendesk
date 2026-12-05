@@ -58,8 +58,12 @@ FoamyPrefsQueue {
             writer: queue.writer,
             entry: queue.entry
           }
-      } else if (queue.beforePublication?.writer === queue.writer)
-        queue.beforePublication = null
+      } else if (queue.entry && queue.beforePublication?.writer === queue.writer) {
+        // An external write can restore the already published entry before
+        // the coalesced layout update. The writer has now confirmed that entry.
+        queue.finishDelivery()
+        queue.reconcile(true)
+      }
     }
   }
   property Connections publication: Connections {
@@ -70,13 +74,16 @@ FoamyPrefsQueue {
       const next = queue.layoutEntry(queue.writer.bar.layoutConfig)
       if (!next || Prefs.equal(next, queue.beforePublication.entry))
         return
-      // The host can coalesce an accepted pick and a newer outside edit
-      // into this publication. Only an unfinished CLI write can land later.
-      queue.pending = queue.current ? {
-        [queue.current.key]: queue.current.value
-      } : ({})
-      queue.beforePublication = null
+      queue.finishDelivery()
     }
+  }
+
+  function finishDelivery() {
+    // Only an unfinished CLI write can still land after this delivery.
+    pending = current ? {
+      [current.key]: current.value
+    } : ({})
+    beforePublication = null
   }
 
   function sameEntry(delivered) {
@@ -177,7 +184,7 @@ FoamyPrefsQueue {
     for (const section of Object.keys(outstanding)) {
       const expected = sections[section]
       if (!matches(section, expected, entry)) {
-        // Only a new public snapshot can supersede an accepted write.
+        // The host must publish the replacement or confirm its return to the published value.
         if (!published)
           continue
         superseded(section)
