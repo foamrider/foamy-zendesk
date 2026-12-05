@@ -19,10 +19,20 @@ FoamyPrefsQueue {
   readonly property var handoff: handoffDelivery?.expected ?? null
   function removePanel(panel) {
     const remaining = panels.filter(other => other !== panel)
-    if (writer === panel)
-      handoffDelivery = deliveries.find(d => d.panel === remaining[0]) ?? null
+    let confirmed = false
+    if (writer === panel) {
+      const successor = deliveries.find(d => d.panel === remaining[0])
+      handoffDelivery = successor && !successor.settled ? successor : null
+      confirmed = successor?.settled && !!outstanding.connection
+    }
     deliveries = deliveries.filter(d => d.panel !== panel)
     panels = remaining
+    if (confirmed) {
+      // The new writer saw or superseded the save before the departing writer did.
+      const sections = Object.assign({}, outstanding)
+      delete sections.connection
+      outstanding = sections
+    }
     reconcile()
   }
 
@@ -31,11 +41,13 @@ FoamyPrefsQueue {
       return
     const values = panel.settings || {}
     const delivery = deliveries.find(d => d.panel === panel)
-    if (panel === writer && !delivery && !reflectsConnection(deliveries[0].expected, values)) {
+    if (panel === writer && delivery?.settled && !reflectsConnection(delivery.expected, values)) {
       // The writer has already confirmed our save and now reports another connection.
       deliveries = []
-    } else if (delivery && !stillWaiting(delivery, values)) {
-      deliveries = deliveries.filter(d => d !== delivery)
+    } else if (delivery && !delivery.settled && !stillWaiting(delivery, values)) {
+      deliveries = deliveries.map(d => d === delivery ? Object.assign({}, d, {
+          settled: true
+        }) : d)
     }
   }
 
@@ -66,11 +78,17 @@ FoamyPrefsQueue {
         })) : []
     if (!Schema.saveEditorChanges(queue, expected))
       return false
-    if (section === "connection")
-      deliveries = recipients.filter(d => panels.includes(d.panel) && stillWaiting(d, d.panel.settings || {}))
+    if (section === "connection") {
+      // The new accepted edit supersedes every receipt for the previous edit.
+      deliveries = recipients.filter(d => panels.includes(d.panel)).map(d => Object.assign({}, d, {
+          settled: !stillWaiting(d, d.panel.settings || {})
+        }))
+    }
     const sections = Object.assign({}, outstanding)
     sections[section] = expected
     outstanding = sections
+    if (section === "connection")
+      handoffDelivery = null
     reconcile()
     return true
   }

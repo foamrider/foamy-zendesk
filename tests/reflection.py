@@ -108,6 +108,27 @@ ShellRoot {
       if (Quickshell.env("REFLECTION_CASE") === "after-confirm") b.settings = latest
       until(() => !editor.busy && !account.busy, newerHost, "the writer confirmed the prior save")
     }); break
+    case "survivor-confirmed-first": edit(a, "connection", {zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"}, () => {
+      b.settings = latest
+      until(() => !editor.busy, newerHost, "the writer timed out after the other monitor confirmed")
+    }); break
+    case "handoff-edit": edit(a, "connection", desired, () => {
+      a.settings = latest
+      until(() => !editor.busy && !account.busy, () => {
+        first.active = false
+        until(() => b.prefs.bar === barB, () => {
+          edit(b, "connection", {zendeskAddress:old.zendeskAddress, oauthClientId:old.oauthClientId, oauthPort:old.oauthPort}, () => {
+            b.settings = latest
+            until(() => !editor.busy && !account.busy, () => {
+              page(b).saveRequested("hideRead", true)
+              check(same(latest, old) && latest.hideRead, "a superseded handoff overwrote the accepted edit")
+              account.signIn()
+              until(() => !account.busy, done, "login used the connection selected on the survivor")
+            }, "the new writer finished its replacement edit")
+          })
+        }, "survivor took over before its first reflection")
+      }, "first monitor confirmed the initial edit")
+    }); break
     case "handoff": edit(a, "connection", desired, handoff); break
     case "replacement": case "replacement-connection": edit(a, "connection", desired, replacePending); break
     case "port": invalidPort("80"); break
@@ -269,6 +290,8 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
         ("host-first", [list(new) + ["--port", "48002"]], {old, new}),
         ("after-confirm", [list(new) + ["--port", "48002"]], {old, new, prior}),
         ("newer-survivor", [list(new) + ["--port", "48002"]], {old, new, prior}),
+        ("survivor-confirmed-first", [list(new) + ["--port", "48002"]], {old, new}),
+        ("handoff-edit", [list(old) + ["--port", "48991"]], {old, new}),
         ("handoff", [list(new) + ["--port", "48002"]], {old, new}),
         ("replacement", [], {old}),
         ("replacement-connection", [], {old}),
