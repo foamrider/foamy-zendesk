@@ -15,7 +15,6 @@ kit = Path(
         plugin.parent / "foamy-kit",
     )
 )
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(kit / "preview"))
 import harness
 
@@ -280,7 +279,7 @@ ShellRoot {
       view.moveRequested(0, 1)
       var openSettingsBtn = find(view, "openSettings")
       check(openSettingsBtn.visible && openSettingsBtn.hasCursor, "emptyState openSettings button receives cursor stop")
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(view.editingSettings === true, "Enter on emptyState openSettings opens settings")
       view.editingSettings = false
 
@@ -291,7 +290,7 @@ ShellRoot {
       var emptyActionBtn = find(view, "emptyAction")
       check(emptyActionBtn.visible && emptyActionBtn.hasCursor, "emptyState Cancel button receives cursor stop")
       // 3b & 4b: Enter on Cancel resets waiting even when !loginProcess.running.
-      view.activateRequested()
+      view.activateRequested(Qt.NoModifier)
       check(account.state === "signed_out", "cancelSignIn resets waiting when !loginProcess.running (got " + account.state + ")")
       Qt.callLater(nextStep)
       break
@@ -600,7 +599,7 @@ def check_snooze_before_first_fetch():
     thread.start()
     old_umask = os.umask(0o022)
     run = harness.Run(
-        "4.5",
+        harness.test_host(),
         SNOOZE_QML,
         plugin=plugin,
         prefix="foamy-zendesk-snooze-",
@@ -631,7 +630,7 @@ def check_snooze_before_first_fetch():
 
 def check_qml_regressions():
     run = harness.Run(
-        "4.5",
+        harness.test_host(),
         REGRESSIONS_QML,
         plugin=plugin,
         prefix="foamy-zendesk-lifecycle-",

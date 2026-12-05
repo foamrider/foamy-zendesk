@@ -6,8 +6,7 @@ signed in, and tickets open in a fake xdg-open instead of a browser.
 
   python3 tests/runtime.py
 
-The host is Omarchy 4.5, the installed /usr/share/omarchy/shell
-(FOAMY_HOST_45 picks another 4.5 tree).
+The kit selects the configured test shell or the installed release.
 """
 
 import os
@@ -24,8 +23,6 @@ kit = Path(
         plugin.parent / "foamy-kit",
     )
 )
-# Set before the harness reads them.
-os.environ.setdefault("FOAMY_HOST_45", "/usr/share/omarchy/shell")
 sys.path.insert(0, str(kit / "preview"))
 import harness
 
@@ -660,14 +657,14 @@ ShellRoot {
       ev.mouseClick(undo, undo.width / 2, undo.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
       if (!check(store.unreadCount === 3 && !store.canUndoMarkAll, "Undo restores the batch")) return;
       view.cursor.index = view.firstTicketStop;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       break;
     case 6:
       if (!check(view.repeater.itemAt(0).expanded && store.tickets.get(0).read, "keyboard activation opens the card and marks it read")) return;
       view.cursor.index = view.firstTicketStop + 1;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(store.count === 3 && !store.tickets.get(0).read, "keyboard Mark as unread")) return;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(store.tickets.get(0).read, "keyboard Mark as read")) return;
       view.toggleTicket("4824");
       if (!check(view.expandedIds.length === 1 && view.expandedIds[0] === "4824" && !view.repeater.itemAt(0).expanded && view.repeater.itemAt(2).expanded,
@@ -678,7 +675,7 @@ ShellRoot {
       one.prefs.save("hideRead", true);
       if (!check(store.count === 2 && store.unreadCount === 2, "hide read tickets")) return;
       view.cursor.index = view.firstTicketStop + 1;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(store.count === 1 && view.cursor.index === view.firstTicketStop, "a hidden read ticket leaves; cursor stays on the next card")) return;
       var lastId = store.tickets.get(0).id;
       view.toggleTicket(lastId);
@@ -688,7 +685,7 @@ ShellRoot {
       one.prefs.save("hideRead", false);
       if (!check(store.count === 3, "showing read tickets again")) return;
       view.cursor.index = view.settingsStop;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(view.band.menuOpen && view.blocked && !view.editingSettings, "Enter on ⋯ opens the menu, which takes the keys")) return;
       view.band.closeMenu();
       // The menu's Settings entry (last) goes through the band's settingsClicked.
@@ -1413,7 +1410,7 @@ ShellRoot {
       shell.savedY = one.popup.contentHeight;
       // Enter on the first ticket shows it in the pane and marks it read.
       view.cursor.index = view.firstTicketStop;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       var shown = view.repeater.itemAt(0);
       if (!check(view.selected && view.selected.ticket.id === "4821" && view.pane.visible && !view.overview.visible
                  && shown.selected && !shown.expanded && store.ticketById("4821").ticket.read, "Enter shows the ticket in the pane, read, not opened in place")) return;
@@ -1437,7 +1434,7 @@ ShellRoot {
       ev.mouseMove(view.band, 10, 10, -1, Qt.NoButton, Qt.NoModifier);
       view.cursor.index = view.paneFirstStop;
       if (!check(view.pane.readButton.hasCursor, "the pane's read action takes the cursor")) return;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(!store.ticketById("4821").ticket.read && view.pane.readButton.iconName === "mail-open" && view.selected.ticket.id === "4821",
                  "Mark as unread in the pane keeps the ticket shown")) return;
       // An update while a ticket is shown waits, and says how to show it.
@@ -1446,7 +1443,7 @@ ShellRoot {
                  "an update waits while a ticket is shown, with Show")) return;
       shell.openBase = shell.opened().length;
       view.cursor.index = view.paneFirstStop + 1;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       break;
     case 57:
       if (!check(shell.opened().slice(shell.openBase).join() === "https://" + store.host + "/agent/tickets/4821", "View in Zendesk in the pane opens the ticket")) return;
@@ -1495,7 +1492,7 @@ ShellRoot {
       if (!check(shell.keysBorder(lastRow) && shell.keysBorders(view).length === 1, "the overview's row under the keys shows their border (" + shell.keysBorders(view) + ")")) return;
       // Enter on the last waiting ticket: the selection leaves the pane two
       // stops, and the cursor lands on the ticket's row.
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(view.selected && view.selected.ticket.id === "4902" && view.cursor.index === view.firstTicketStop + view.selected.index,
                  "Enter on the overview's last waiting ticket shows it, the cursor on its row")) return;
       // The conversation, from the keyboard: Down scrolls it to its end, then
@@ -1525,7 +1522,7 @@ ShellRoot {
       view.moveRequested(0, -1);
       // Enter on the conversation opens nothing.
       shell.openBase = shell.opened().length;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       if (!check(view.cursor.index === view.conversationStop && !store.launching && store.launches.length === 0 && view.selected.ticket.id === "4902",
                  "Enter on the conversation does nothing")) return;
       // A wheel notch still animating doesn't undo a key's step.
@@ -1608,11 +1605,11 @@ ShellRoot {
       var overviewWalk = shell.keysWalk(view, view.paneFirstStop, view.paneFirstStop + 5);
       if (!check(overviewWalk.length === 0 && moreLink.hasCursor, "↓ through the overview and its link: the keys' border on each (" + overviewWalk + ")")) return;
       // Enter on "Show less": the cursor lands on the fifth row, a key's cursor.
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       view.cursor.index = view.paneFirstStop + total - 1;
       view.moveRequested(0, 1);
       if (!check(moreLink.hasCursor && moreLink.text === "Show less", "↓ onto Show less")) return;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       var fifth = view.overview.awaitingRows.itemAt(4);
       if (!check(view.overview.awaitingRows.count === 5 && view.cursor.index === view.paneFirstStop + 4 && shell.keysBorder(fifth) && shell.keysBorders(view).length === 1,
                  "Enter on Show less: the fifth row has the keys' border (" + JSON.stringify([view.cursor.index, shell.keysBorders(view)]) + ")")) return;
@@ -2179,7 +2176,7 @@ ShellRoot {
       if (!shell.keeps("the overview's late wait", shell.find(overviewRow, "age"), Qt.tint(one.popup.cardItem.color, overviewRow.color))) return;
       // #4821 in the Wide pane, its row selected with the cursor.
       view.cursor.index = view.firstTicketStop;
-      view.activateRequested();
+      view.activateRequested(Qt.NoModifier);
       break;
     case 99:
       var paneEntry = view.pane.comments.children.find(function(item) { return item.model && item.model.internal; });
@@ -2310,7 +2307,7 @@ if os.geteuid() == 0:
     sys.exit(1)
 
 run = harness.Run(
-    "4.5",
+    harness.test_host(),
     SHELL,
     plugin=plugin,
     prefix="foamy-zendesk-runtime-",
