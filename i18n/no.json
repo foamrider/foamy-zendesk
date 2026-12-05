@@ -266,6 +266,7 @@
   "Redirect _port": "Omdirigerings_port",
   "_Use a weekly schedule": "_Bruk ukentlig tidsplan",
   "_Outside the schedule": "_Utenfor tidsplanen",
+  "These changes are too long to save together. Shorten the text and try again.": "Endringene er for store til å lagres samlet. Kort ned teksten og prøv igjen.",
   "Use HH:MM. Only the end time can be 24:00.": "Bruk TT:MM. Bare sluttiden kan være 24:00.",
   "_Monday": "_Mandag",
   "_Tuesday": "_Tirsdag",

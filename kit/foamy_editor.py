@@ -1,4 +1,4 @@
-# foamy-kit 0.19.0 5d6b7229376ecc2bfd03178b0cb5b947a451afd5298c5cfdf7e68515c83b0275 — do not edit; change foamy-kit and run sync
+# foamy-kit 0.19.0 3ec8e504db0d7b64d58eb954626161bee3a169d5f62f52e77a269ec8702e71a4 — do not edit; change foamy-kit and run sync
 """GTK4 settings editor for Foamy plugins. The caller owns settings and persistence."""
 
 import json
@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-INPUT_LIMIT = 4096
+WIRE_LIMIT = 4096
 DAYS = {
     "scheduleMonday": "_Monday",
     "scheduleTuesday": "_Tuesday",
@@ -90,8 +90,8 @@ class Section:
 
 def read_request(stream, sections):
     # A newline completes the envelope even when the parent keeps its pipe open.
-    line = stream.readline(INPUT_LIMIT + 1)
-    if len(line) > INPUT_LIMIT or not line.endswith(b"\n"):
+    line = stream.readline(WIRE_LIMIT + 1)
+    if len(line) > WIRE_LIMIT or not line.endswith(b"\n"):
         raise ValueError
     request = json.loads(line.decode("utf-8"))
     if not isinstance(request, dict) or request.keys() != {"section", "values", "language"}:
@@ -125,6 +125,11 @@ def gtk4():
     from gi.repository import Gtk
 
     return Gtk
+
+
+def reply_line(changes):
+    # ASCII JSON makes the newline-terminated wire budget independent of the locale.
+    return json.dumps(changes, ensure_ascii=True, separators=(",", ":")) + "\n"
 
 
 class Editor:
@@ -316,15 +321,22 @@ class Editor:
         try:
             values = {key: read() for key, read in self.readers.items()}
         except InvalidField as issue:
-            message = self.tr(issue.message)
-            self.error.set_text(message)
-            self.error.set_visible(True)
             issue.widget.grab_focus()
             self.queue_reveal()
-            self.error.announce(message, self.Gtk.AccessibleAnnouncementPriority.HIGH)
+            self.show_error(issue.message)
             return
-        self.result = {key: value for key, value in values.items() if value != self.initial[key]}
+        changes = {key: value for key, value in values.items() if value != self.initial[key]}
+        if len(reply_line(changes)) > WIRE_LIMIT:
+            self.show_error("These changes are too long to save together. Shorten the text and try again.")
+            return
+        self.result = changes
         self.window.close()
+
+    def show_error(self, key):
+        message = self.tr(key)
+        self.error.set_text(message)
+        self.error.set_visible(True)
+        self.error.announce(message, self.Gtk.AccessibleAnnouncementPriority.HIGH)
 
 
 class InvalidField(ValueError):
@@ -361,5 +373,5 @@ def run_editor(sections, translator_for):
     editor.window.present()
     loop.run()
     if editor.result is not None:
-        print(json.dumps(editor.result, separators=(",", ":")), flush=True)
+        print(reply_line(editor.result), end="", flush=True)
     return 0

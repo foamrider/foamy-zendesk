@@ -1,4 +1,4 @@
-// foamy-kit 0.19.0 c098ee1cc512f50c1bd1110d05b0b6fb17949882fbf40bc7ce410d631dce168b — do not edit; change foamy-kit and run sync
+// foamy-kit 0.19.0 401ff74f7ac9ac052f3595fbf65df12e61717c8d87a14daea8f74a7ab10ec455 — do not edit; change foamy-kit and run sync
 import QtQuick
 import Quickshell.Io
 
@@ -45,7 +45,6 @@ QtObject {
     ++generation
     request = line
     output.clear()
-    diagnostics.clear()
     child.running = true
     return true
   }
@@ -55,7 +54,7 @@ QtObject {
       return
     const text = output.text
     let changes = null
-    if (ok && !output.truncated && !diagnostics.truncated && !/[^\x00-\x7f]/.test(text)) {
+    if (ok && !output.truncated && !/[^\x00-\x7f]/.test(text)) {
       try {
         const reply = text === "" ? ({}) : JSON.parse(text)
         // Duplicate names are ambiguous after parsing. Only one flat map
@@ -88,13 +87,14 @@ QtObject {
       onTruncatedChanged: if (truncated)
         child.signal(9)
     }
-    stderr: FoamyBoundedCollector {
-      id: diagnostics
-      limit: 4096
-      onTruncatedChanged: if (truncated)
-        child.signal(9)
+    // GTK warnings can include settings text. Drain them without retaining
+    // their contents or interrupting a user who still has a draft open.
+    stderr: SplitParser {
+      splitMarker: ""
     }
     onExited: function (code, status) {
+      if (code !== 0 || status !== 0)
+        console.warn("foamy-kit: settings editor exited with code " + code + " and status " + status)
       root.complete(code === 0 && status === 0)
     }
     // A failed launch can stop without emitting exited. Give normal exit

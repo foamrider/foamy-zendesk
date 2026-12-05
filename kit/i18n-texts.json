@@ -19,5 +19,6 @@
   {"component": "FoamyExternalEditor", "text": "From", "source": "foamy_editor.py"},
   {"component": "FoamyExternalEditor", "text": "To", "source": "foamy_editor.py"},
   {"component": "FoamyExternalEditor", "text": "Local time. Turn a day off to skip it. Overnight ranges are supported.", "source": "foamy_editor.py"},
+  {"component": "FoamyExternalEditor", "text": "These changes are too long to save together. Shorten the text and try again.", "source": "foamy_editor.py"},
   {"component": "FoamyExternalEditor", "text": "Use HH:MM. Only the end time can be 24:00.", "source": "foamy_editor.py"}
 ]
