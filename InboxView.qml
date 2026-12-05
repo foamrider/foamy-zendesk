@@ -18,7 +18,7 @@ PanelKeyCatcher {
   property bool saving: false
   property string settingsError: ""
   property bool retryable: false
-  // That queue itself: a dropdown or schedule row linked to it (queue,
+  // That queue itself: a dropdown linked to it (queue,
   // queueKey) shows the saved value again at once when the queue refuses
   // its save.
   property FoamyPrefsQueue prefsQueue: null
@@ -342,9 +342,10 @@ PanelKeyCatcher {
       editingSettings = true
     else if (emptyState.kind === "waiting")
       ZendeskAccount.cancelSignIn()
-    else if (emptyState.kind === "expired")
-      ZendeskAccount.signIn()
-    else if (!(emptyState.kind === "failed" && TicketStore.loading))
+    else if (emptyState.kind === "expired") {
+      if (settingsView.connectionReady)
+        ZendeskAccount.signIn()
+    } else if (!(emptyState.kind === "failed" && TicketStore.loading))
       TicketStore.refresh()
   }
   function activateCursor() {
@@ -733,6 +734,7 @@ PanelKeyCatcher {
           anchors.horizontalCenter: parent.horizontalCenter
           text: emptyState.action
           kind: emptyState.kind === "expired" ? "primary" : "secondary"
+          actionEnabled: emptyState.kind !== "expired" || settingsView.connectionReady
           busy: emptyState.kind === "failed" && TicketStore.loading
           hasCursor: navCursor.at(root.emptyStop)
           cursorByKeys: navCursor.byKeys
@@ -1011,7 +1013,7 @@ PanelKeyCatcher {
     width: parent.width
     height: parent.height
     saving: root.saving
-    error: root.settingsError
+    error: [root.settingsError, ZendeskAccount.editor.error].filter(Boolean).join("\n")
     retryable: root.retryable
     onBack: root.editingSettings = false
     onRetry: root.retryRequested()
@@ -1020,10 +1022,7 @@ PanelKeyCatcher {
     columnWidth: FoamyStyle.popupWidthWide - FoamyStyle.padding * 2
 
     // The account comes first: "Open settings" on the first run lands on it.
-    // Signed in, it is who and Sign out. Signed out, a form read from the
-    // top: what an admin must do first, the three fields, the redirect URL
-    // they give, then the state and Sign in. Nothing here is secret: the
-    // OAuth tokens live in the keyring, handled by the helper.
+    // The editor and OAuth helper have separate lifetimes from this popup.
     FoamySettingsSection {
       id: zendeskSection
       objectName: "zendeskSection"
@@ -1031,57 +1030,13 @@ PanelKeyCatcher {
       title: FoamyI18n.t("Account")
       description: ZendeskAccount.signedIn ? "" : FoamyI18n.t("Before you can sign in, a Zendesk admin must create an OAuth client. The sign-in is kept in your keyring.")
       info: FoamyI18n.t("A Zendesk admin creates the OAuth client once, in Admin Center › Apps and integrations › APIs › OAuth clients: kind Public, redirect URL %1, read access. Enter its unique identifier as the OAuth client ID.", [settingsView.redirectUrl])
-      FoamyTextSettingField {
-        id: addressField
-        objectName: "addressField"
+      FoamyButton {
+        objectName: "editConnection"
         visible: !ZendeskAccount.signedIn
-        enabled: settingsView.connectionEditable
-        opacity: enabled ? 1 : FoamyStyle.disabledOpacity
-        width: parent.width
-        label: FoamyI18n.t("Zendesk address")
-        placeholderText: "acme.zendesk.com"
-        value: root.pref("zendeskAddress")
-        validate: function (text) {
-          return new RegExp(Schema.addressPattern).test(text) || FoamyI18n.t("Enter your Zendesk address, like acme or acme.zendesk.com.")
-        }
-        onCommitted: function (value) {
-          root.saveRequested("zendeskAddress", value)
-        }
-      }
-      FoamyTextSettingField {
-        id: clientIdField
-        objectName: "clientIdField"
-        visible: !ZendeskAccount.signedIn
-        enabled: settingsView.connectionEditable
-        opacity: enabled ? 1 : FoamyStyle.disabledOpacity
-        width: parent.width
-        label: FoamyI18n.t("OAuth client ID")
-        placeholderText: FoamyI18n.t("Unique identifier")
-        value: root.pref("oauthClientId")
-        validate: function (text) {
-          return new RegExp(Schema.clientIdPattern).test(text) || FoamyI18n.t("Enter the OAuth client's unique identifier.")
-        }
-        onCommitted: function (value) {
-          root.saveRequested("oauthClientId", value)
-        }
-      }
-      FoamyTextSettingField {
-        id: portField
-        objectName: "portField"
-        visible: !ZendeskAccount.signedIn
-        enabled: settingsView.connectionEditable
-        opacity: enabled ? 1 : FoamyStyle.disabledOpacity
-        width: parent.width
-        label: FoamyI18n.t("Redirect port")
-        // Empty means the default; the placeholder shows it.
-        placeholderText: String(Schema.defaultPort)
-        value: root.pref("oauthPort")
-        validate: function (text) {
-          return text === "" || (/^[0-9]{4,5}$/.test(text) && Number(text) >= 1024 && Number(text) <= 65535) || FoamyI18n.t("Choose a redirect port between 1024 and 65535.")
-        }
-        onCommitted: function (value) {
-          root.saveRequested("oauthPort", value)
-        }
+        text: FoamyI18n.t("Edit connection")
+        focusable: true
+        actionEnabled: ZendeskAccount.editor.connectionEditable && !ZendeskAccount.editor.busy && !root.saving
+        onClicked: ZendeskAccount.editor.open("connection", root.prefsQueue)
       }
       PlainText {
         objectName: "redirectHint"
@@ -1091,8 +1046,6 @@ PanelKeyCatcher {
         color: FoamyPalette.mutedText
         font.pixelSize: FoamyStyle.font.bodySmall
       }
-      // Signed in, the only row. Signed out, the form's last: the state on
-      // the reading start and Sign in at the end, after the fields it needs.
       RowLayout {
         objectName: "accountRow"
         width: parent.width
@@ -1125,14 +1078,13 @@ PanelKeyCatcher {
           text: ZendeskAccount.signedIn ? FoamyI18n.t("Sign out") : ZendeskAccount.state === "waiting" ? FoamyI18n.t("Cancel") : FoamyI18n.t("Sign in")
           kind: ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" ? "secondary" : "primary"
           busy: ZendeskAccount.state === "checking" || ZendeskAccount.logoutInFlight || ZendeskAccount.logoutProcess.running
-          // Typed but not yet saved counts: the click saves the fields first.
           actionEnabled: ZendeskAccount.state !== "unavailable" && (ZendeskAccount.signedIn || ZendeskAccount.state === "waiting" || settingsView.connectionReady)
           onClicked: {
             if (ZendeskAccount.signedIn)
               ZendeskAccount.signOut()
             else if (ZendeskAccount.state === "waiting")
               ZendeskAccount.cancelSignIn()
-            else if (settingsView.saveConnection())
+            else if (settingsView.connectionReady)
               ZendeskAccount.signIn()
           }
         }
@@ -1251,136 +1203,20 @@ PanelKeyCatcher {
       }
     }
 
-    // Turning the schedule on scrolls the new day rows into view.
-    property bool revealSchedule: false
-    readonly property bool scheduleOn: root.pref("scheduleEnabled") === true
-    onScheduleOnChanged: if (scheduleOn && revealSchedule) {
-      revealSchedule = false
-      Qt.callLater(function () {
-        settingsView.ensureVisible(scheduleSection)
-      })
-    }
     FoamySettingsSection {
-      id: scheduleSection
       width: parent.width
       title: FoamyI18n.t("Schedule")
-      description: settingsView.scheduleOn ? FoamyI18n.t("Local time. Turn a day off to skip it. Overnight ranges are supported.") : ""
-      FoamyToggle {
-        objectName: "scheduleEnabled"
-        width: parent.width
-        label: FoamyI18n.t("Use a weekly schedule")
-        description: FoamyI18n.t("Dim or hide Zendesk outside your working hours.")
-        checked: settingsView.scheduleOn
-        enabled: !root.saving
-        onClicked: {
-          settingsView.revealSchedule = !checked
-          root.saveRequested("scheduleEnabled", !checked)
-        }
-      }
-      FoamyDropdown {
-        objectName: "scheduleOutsideMode"
-        visible: settingsView.scheduleOn
-        width: parent.width
-        compact: true
-        label: FoamyI18n.t("Outside the schedule")
-        value: root.pref("scheduleOutsideMode")
-        enabled: !root.saving
-        queue: root.prefsQueue
-        queueKey: "scheduleOutsideMode"
-        options: [
-          {
-            value: "mute",
-            label: FoamyI18n.t("Dim")
-          },
-          {
-            value: "hide",
-            label: FoamyI18n.t("Hide")
-          }
-        ]
-        onChanged: function (value) {
-          root.saveRequested("scheduleOutsideMode", value)
-        }
-      }
-      RowLayout {
-        visible: settingsView.scheduleOn
-        width: parent.width
-        spacing: FoamyStyle.gap
-        Item {
-          Layout.fillWidth: true
-        }
-        PlainText {
-          Layout.preferredWidth: Style.space(64)
-          text: FoamyI18n.t("From")
-          color: FoamyPalette.secondaryText
-          horizontalAlignment: Text.AlignHCenter
-          font.pixelSize: FoamyStyle.font.bodySmall
-        }
-        PlainText {
-          Layout.preferredWidth: Style.space(64)
-          text: FoamyI18n.t("To")
-          color: FoamyPalette.secondaryText
-          horizontalAlignment: Text.AlignHCenter
-          font.pixelSize: FoamyStyle.font.bodySmall
-        }
-      }
-      Repeater {
-        model: settingsView.scheduleOn ? Schema.dayKeys : []
-        FoamyScheduleDay {
-          required property string modelData
-          required property int index
-          width: parent.width
-          objectName: modelData
-          label: FoamyI18n.t(Schema.dayLabels[index])
-          labelComponent: Component {
-            PlainText {}
-          }
-          fromLabel: FoamyI18n.t("From")
-          toLabel: FoamyI18n.t("To")
-          value: root.pref(modelData)
-          enabled: !root.saving
-          queue: root.prefsQueue
-          queueKey: modelData
-          onChanged: function (range) {
-            root.saveRequested(modelData, range)
-          }
-          onInvalid: root.saveRequested(modelData, "invalid")
-        }
+      description: FoamyI18n.t("Dim or hide Zendesk outside your working hours.")
+      FoamyButton {
+        objectName: "editSchedule"
+        text: FoamyI18n.t("Edit schedule")
+        focusable: true
+        actionEnabled: !ZendeskAccount.editor.busy && !root.saving
+        onClicked: ZendeskAccount.editor.open("schedule", root.prefsQueue)
       }
     }
 
-    // What the fields hold now, saved or still being typed.
-    readonly property bool connectionReady: addressField.field.text.trim() !== "" && addressField.problem(addressField.field.text.trim()) === "" && clientIdField.field.text.trim() !== "" && clientIdField.problem(clientIdField.field.text.trim()) === "" && portField.problem(portField.field.text.trim()) === ""
-    // While a sign-in waits in the browser, the connection fields take no
-    // input. A value typed then would be saved when its field loses the
-    // focus (as when the browser takes it), which stops the sign-in, or when
-    // the sign-in ends and the fields hide, which drops the user who just
-    // signed in.
-    readonly property bool connectionEditable: ZendeskAccount.state !== "waiting"
-    // A connection field whose save the queue refuses or fails shows the
-    // saved value again, and the same text can be sent again. A save the
-    // queue refuses at once fails inside the field's own commit.
-    Connections {
-      target: root.prefsQueue
-      function onFailed(key) {
-        if (key === "zendeskAddress")
-          addressField.saveFailed()
-        else if (key === "oauthClientId")
-          clientIdField.saveFailed()
-        else if (key === "oauthPort")
-          portField.saveFailed()
-      }
-    }
-    // Saves any field still being edited. False when one is invalid (the
-    // field says why), or when the saved connection is then not the one the
-    // fields held: the queue refused a save (the field shows the saved value
-    // again, the page the error) or keeps it waiting behind another save.
-    // Sign in would then use the connection saved before.
-    function saveConnection() {
-      var typed = [addressField.field.text.trim(), clientIdField.field.text.trim(), portField.field.text.trim()]
-      if (!(addressField.commitEdit(false) && clientIdField.commitEdit(false) && portField.commitEdit(false)))
-        return false
-      return root.pref("zendeskAddress") === typed[0] && root.pref("oauthClientId") === typed[1] && root.pref("oauthPort") === typed[2]
-    }
+    readonly property bool connectionReady: !ZendeskAccount.editor.editingConnection && !root.saving && ZendeskAccount.configured && Schema.validPort(root.pref("oauthPort"))
     readonly property string redirectUrl: "http://127.0.0.1:" + (Number(root.pref("oauthPort")) || Schema.defaultPort) + "/callback"
     readonly property string accountTitle: {
       switch (ZendeskAccount.state) {
@@ -1404,7 +1240,7 @@ PanelKeyCatcher {
     readonly property string accountDetail: {
       switch (ZendeskAccount.state) {
       case "not_configured":
-        return FoamyI18n.t("Enter the Zendesk address and OAuth client ID above.")
+        return FoamyI18n.t("Open Edit connection to enter your Zendesk address and OAuth client ID.")
       case "waiting":
         return FoamyI18n.t("Finish signing in in your browser.")
       case "signed_in":

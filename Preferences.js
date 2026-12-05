@@ -5,9 +5,12 @@ var dayKeys = ["scheduleMonday", "scheduleTuesday", "scheduleWednesday", "schedu
 // `acme`, `acme.zendesk.com` or `https://acme.zendesk.com/`; the helper normalizes it.
 var addressPattern = "^$|^(https://)?[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?([.]zendesk[.]com)?/?$"
 var clientIdPattern = "^$|^[A-Za-z0-9_.][A-Za-z0-9_.-]{0,127}$"
+function validPort(value) {
+  return value === "" || (typeof value === "string" && /^[0-9]{4,5}$/.test(value) && Number(value) >= 1024 && Number(value) <= 65535)
+}
+
 var defaultPort = 47823
 var refreshChoices = [60, 120, 300, 600, 900]
-var dayLabels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 var fields = [
   // The popup: "standard" (the list, tickets open in place) or "wide" (the
@@ -32,4 +35,12 @@ var fields = [
   { key: "refreshSeconds", type: "integer", defaultValue: 60, min: 60, max: 900, step: 60 }
 ])
 
-if (typeof module !== "undefined") module.exports = { fields: fields, dayKeys: dayKeys, dayLabels: dayLabels, schedulePattern: schedulePattern, addressPattern: addressPattern, clientIdPattern: clientIdPattern, defaultPort: defaultPort, refreshChoices: refreshChoices }
+// The host replaces the full entry. Keep unknown settings and commit the
+// whole section together so OAuth never observes a partially updated tuple.
+function saveEditorChanges(queue, changes) {
+  var next = Object.assign({}, queue.effectiveSettings, changes)
+  delete next.id
+  return queue.bar.shell.updateEntryInline(queue.moduleName, next) === true
+}
+
+if (typeof module !== "undefined") module.exports = { fields: fields, dayKeys: dayKeys, schedulePattern: schedulePattern, addressPattern: addressPattern, clientIdPattern: clientIdPattern, defaultPort: defaultPort, refreshChoices: refreshChoices }

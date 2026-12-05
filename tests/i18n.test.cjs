@@ -9,7 +9,6 @@ const fs = require('node:fs');
 const path = require('node:path');
 const en = require('../i18n/en.json');
 const no = require('../i18n/no.json');
-const Schema = require('../Preferences.js');
 
 const root = path.join(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
@@ -80,12 +79,41 @@ function kitTexts() {
   return require('../kit/i18n-texts.json').map(entry => entry.text);
 }
 
+// GTK uses the same catalogs. The weekday mnemonics and validation messages
+// are translated when the editor builds its rows or reports a field error.
+function editorKeys() {
+  const program = `
+import json, runpy
+adapter = runpy.run_path("bin/settings-editor.py")
+kit = adapter["editor"]
+keys = set()
+def translate(text):
+    keys.add(text)
+    return text
+for section in adapter["SECTIONS"].values():
+    keys.add(section.title)
+    for field in section.fields:
+        if isinstance(field, kit.WeekFields):
+            continue
+        keys.add(field.label)
+        if isinstance(field, kit.TextField):
+            keys.add(field.error)
+            field.placeholder(translate)
+            if field.hint:
+                field.hint(field.default, translate)
+        if isinstance(field, kit.ChoiceField):
+            keys.update(field.options.values())
+print(json.dumps(sorted(keys)))
+`;
+  return JSON.parse(require('node:child_process').execFileSync('/usr/bin/python3', ['-IB', '-c', program], { cwd: root }));
+}
+
 function dataKeys() {
   const tickets = read('native/src/tickets.rs');
   const mapped = name => [...tickets.match(new RegExp(`fn ${name}\\([\\s\\S]*?\\n}`))[0].matchAll(/=> "([^"]+)"/g)].map(m => m[1]);
   return [
     ...mapped('status'), ...mapped('priority'),
-    ...Schema.dayLabels,
+    ...editorKeys(),
     ...kitTexts(),
   ];
 }
@@ -115,7 +143,7 @@ test('every literal shown through FoamyI18n has an entry; tn keys are plural ent
 
 test('texts passed as data are catalog keys too', () => {
   const keys = dataKeys();
-  assert.ok(keys.includes('On-hold') && keys.includes('Urgent') && keys.includes('Sunday'), keys.join(', '));
+  assert.ok(keys.includes('On-hold') && keys.includes('Urgent') && keys.includes('Su_nday'), keys.join(', '));
   for (const key of keys) assert.ok(Object.hasOwn(en, key), `missing data key: ${key}`);
 });
 

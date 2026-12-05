@@ -59,6 +59,14 @@ QtObject {
     return FoamyNative.command(account.pluginDir, account.helper, args)
   }
 
+  // Recheck the connection editor even if authentication changed and changed back.
+  property int stateChanges: 0
+  onStateChanged: stateChanges++
+  readonly property SettingsEditor editor: SettingsEditor {
+    connectionEditable: !account.signedIn && account.state !== "waiting" && !account.busy
+    authRevision: account.stateChanges + account.configurations + account.signOuts
+  }
+
   function configure(next) {
     if (next.address === address && next.clientId === clientId && next.port === port)
       return
@@ -120,9 +128,9 @@ QtObject {
     start(loginProcess, "auth-login", ["--port", String(port)], "600s")
   }
   function signIn() {
-    if (!configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
+    if (editor.editingConnection || !configured || (signedIn && !logoutInFlight && !logoutProcess.running) || loginInFlight || loginProcess.running || signInPending || state === "unavailable")
       return
-    // Saving connection settings and clicking Sign in can share a single event.
+    // The host can reflect the new connection before its deferred status check.
     if (state === "not_configured")
       check()
     beforeLoginState = state

@@ -106,8 +106,7 @@ Settings (in the ⋯ menu, `s`, or right-click the bar icon), in this order:
 
 - **Account** (first, so "Open settings" on the first run lands on it):
   signed in, who you are and **Sign out**. Signed out, what a Zendesk admin
-  must create first, the connection fields below, the redirect URL they
-  give, then the state and **Sign in**.
+  must create first, **Edit connection**, the redirect URL, and **Sign in**.
 - **Size** (Wide): **Wide** has the reading pane, as above; **Small** is the list alone. **Refresh
   every** (1 to 15 minutes, default 1).
 - **Hide read tickets** (off), **Show unread first** (off), and **Group
@@ -131,10 +130,11 @@ Settings (in the ⋯ menu, `s`, or right-click the bar icon), in this order:
   Zendesk can't push to the desktop (its webhooks need a public server and
   an admin), so a notification comes with the next check: up to **Refresh
   every** late, plus however far Zendesk's search lags.
-- **Use a weekly schedule**: per-day working hours (local time; overnight
-  ranges carry into the next day), as in Foamy Train. Outside them nothing is
-  fetched in the background and the bar icon dims without its count, or the
-  widget hides (it stays while its popup is open). Opening the popup still
+- **Edit schedule** opens a separate settings window. Choose whether to use
+  a weekly schedule, the hours for each day, and whether the widget dims or
+  hides outside those hours. Times are local. Overnight ranges carry into
+  the next day. Outside scheduled hours, background fetching pauses. The
+  bar icon dims without its count or hides until the popup opens. Opening the popup still
   refreshes the inbox, and **Refresh** works; the footer's refresh icon spins
   while it loads.
 - **Snooze until tomorrow** (in the ⋯ menu): mutes the widget until
@@ -166,9 +166,9 @@ placeholders and no unused entries.
 
 ## Zendesk sign-in
 
-OAuth only: the authorization code grant with PKCE for a **public** OAuth
-client, so there is no client secret and no API token. Nothing about the
-account is hard-coded:
+In Settings, choose **Edit connection**. The separate window opens with
+your saved values. The plugin uses the OAuth authorization code grant with
+PKCE for a **public** client. It needs three settings:
 
 - **Zendesk address**: `acme` or `acme.zendesk.com`.
 - **OAuth client ID**: the client's unique identifier.
@@ -179,13 +179,14 @@ A Zendesk admin creates the OAuth client once, in Admin Center › Apps and
 integrations › APIs › OAuth clients: kind **Public**, redirect URL
 `http://127.0.0.1:47823/callback` (or your port), allowed scope `read`.
 
-**Sign in** saves fields still being typed, then opens the browser. It does
-not start while such a save is refused (the field then shows the saved value
-again, and the settings page says why) or still waits behind another save.
+Choose **Save**, then **Sign in** in the Zendesk panel to open the browser.
+**Cancel** in the editor discards your changes. The connection and schedule
+editors run in a separate GTK process so clipboard and accessibility input
+in those windows is handled outside the desktop shell.
+
 The helper listens on `127.0.0.1` only, checks the `state` value, exchanges
-the code at once and shows who is signed in. While the sign-in waits for
-the browser, the connection fields are dimmed and take no input; to change
-them, press **Cancel** first. Tokens are stored in the Secret Service
+the code at once and shows who is signed in. To change the connection while
+a browser sign-in is pending, cancel the sign-in first. Tokens are stored in the Secret Service
 keyring (through `secret-tool`), never in the plugin settings, a file or a
 log; the panel only learns the outcome. Access tokens are refreshed when they
 expire, and the new pair is stored before it is used (Zendesk invalidates the

@@ -225,21 +225,12 @@ ShellRoot {
     var account = Plugin.ZendeskAccount
     switch (shell.step++) {
     case 0:
-      // 1. Leading '-' in clientIdField is rejected in InboxView.qml.
       panel.openSettings()
       var view = panel.popup.bodyItem
-      var page = view.settingsPage
-      var addr = find(page, "addressField")
-      var cid = find(page, "clientIdField")
-      var btn = find(page, "accountButton")
-      addr.dirty = true
-      addr.field.text = "acme"
-      cid.dirty = true
-      cid.field.text = "--help"
-      check(!btn.actionEnabled, "clientIdField rejects --help for Sign in button")
-      check(!cid.commitEdit(false) && cid.error !== "", "clientIdField commitEdit rejects --help")
-      cid.cancelEdit()
-      addr.cancelEdit()
+      var edit = find(view.settingsPage, "editConnection")
+      var signIn = find(view.settingsPage, "accountButton")
+      check(edit && edit.visible && edit.active && !signIn.active,
+            "a fresh account can edit its connection and must configure it before Sign in")
       view.editingSettings = false
 
       // 6. Single-ticket notification summary folds/caps and never splits surrogates.
