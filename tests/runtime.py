@@ -91,6 +91,8 @@ ShellRoot {
     { section: "schedule", result: "stale", output: '{"scheduleWednesday":"09:00-16:00"}' },
     { section: "schedule", result: "refused", output: '{"scheduleWednesday":"09:00-16:00","scheduleOutsideMode":"mute"}' },
     { section: "schedule", result: "save", output: '{"scheduleWednesday":"09:00-16:00","scheduleOutsideMode":"mute"}' },
+    { section: "schedule", result: "stale", inlineMode: "hide", output: '{"scheduleThursday":"10:00-14:00","scheduleOutsideMode":"hide"}' },
+    { section: "schedule", result: "save", inlineMode: "mute", output: '{"scheduleThursday":"10:00-14:00"}' },
     { section: "connection", result: "closed", output: '{"zendeskAddress":"umbrella","oauthClientId":"other-client","oauthPort":"48002"}' }
   ]
   readonly property var editorCase: editorCases[editorIndex]
@@ -1977,6 +1979,7 @@ ShellRoot {
     case 85:
       if (!check(shell.find(view.settingsPage, "editConnection").active, "Cancel makes Edit connection available again")) return;
       // A widget without a bar entry: its settings queue refuses every save.
+      one.prefs.save("scheduleEnabled", true);
       one.moduleName = "";
       view.settingsPage.resetScroll();
       break;
@@ -1996,7 +1999,13 @@ ShellRoot {
       if (!check(JSON.stringify(shell.refused) === JSON.stringify([["panelWidth", "standard"]]), "the queue refuses the pick of Small (" + JSON.stringify(shell.refused) + ")")) return;
       if (!check(size.shownValue === "wide", "a refused pick shows the saved size again at once (shows " + size.shownValue + ")")) return;
       // The other inline dropdowns also restore refused values; Check every saves a number.
-      for (var linked of [["notify", String], ["refreshSeconds", Number]]) {
+      var schedule = shell.find(view.settingsPage, "scheduleEnabled");
+      if (!check(schedule && schedule.checked, "Settings shows the enabled schedule")) return;
+      shell.refused = [];
+      schedule.clicked();
+      if (!check(schedule.checked && view.settingsPage.error && JSON.stringify(shell.refused) === '[["scheduleEnabled",false]]',
+                 "a refused switch leaves the schedule on and shows the save error")) return;
+      for (var linked of [["notify", String], ["refreshSeconds", Number], ["scheduleOutsideMode", String]]) {
         var dropdown = shell.find(view.settingsPage, linked[0]);
         var savedValue = dropdown.value;
         var picked = dropdown.options.map(function(option) { return dropdown.optionValue(option); }).find(function(value) { return value !== savedValue; });
@@ -2025,7 +2034,17 @@ ShellRoot {
     case 90:
       if (!shell.checkEditorRequest()) return;
       if (!check(!one.opened, "launching the external editor dismisses its popup")) return;
-      if (shell.editorCase.result === "stale") {
+      if (shell.editorCase.inlineMode) {
+        two.openSettings();
+        var page = two.popup.bodyItem.settingsPage;
+        var mode = shell.find(page, "scheduleOutsideMode");
+        var picked = shell.editorCase.inlineMode;
+        if (!check(mode.visible && mode.shownValue !== picked, "the second panel shows the current outside mode")) return;
+        mode.select(picked);
+        if (!check(shell.entry.scheduleOutsideMode === picked && mode.shownValue === picked,
+                   "the other panel saves and displays its mode while the GTK draft is open")) return;
+        two.close();
+      } else if (shell.editorCase.result === "stale") {
         two.prefs.save("scheduleWednesday", "07:00-15:00");
         if (!check(one.prefs.value("scheduleWednesday") === "07:00-15:00", "another panel changed Wednesday while the editor was open")) return;
       } else if (shell.editorCase.result === "closed") {
