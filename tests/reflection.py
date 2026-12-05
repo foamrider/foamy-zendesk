@@ -17,6 +17,8 @@ import json, os, sys
 from pathlib import Path
 request = json.loads(sys.stdin.readline())
 out = Path(os.environ["FOAMY_OUT"])
+with (out / "opened").open("a") as log:
+    print(json.dumps(request), file=log)
 wanted = json.loads((out / "draft").read_text())
 print(json.dumps({k: v for k, v in wanted.items() if v != request["values"][k]}))
 """
@@ -44,7 +46,16 @@ ShellRoot {
   readonly property var retried: Object.assign({}, desired, {oauthPort: old.oauthPort})
   property var latest: old
   property int writes: 0
-  function accepted(entry) { latest = entry; writes++ }
+  property bool reflectRetry: false
+  function accepted(entry) {
+    latest = entry
+    writes++
+    if (reflectRetry) {
+      reflectRetry = false
+      a.settings = entry
+      b.settings = entry
+    }
+  }
   MockBar { id: barA; onSavedChanged: if (saved.length) shell.accepted(saved[saved.length - 1].settings) }
   MockBar { id: barB; onSavedChanged: if (saved.length) shell.accepted(saved[saved.length - 1].settings) }
   FloatingWindow {
@@ -97,7 +108,11 @@ ShellRoot {
   }
   function reopen() {
     // Reopen on the other monitor. Keep the displayed port and resubmit the address and client.
-    edit(b, "connection", retried, late)
+    reflectRetry = Quickshell.env("FOAMY_RETRY_TIMING") === "immediate"
+    edit(b, "connection", retried, reflectRetry ? confirmedRetry : late)
+  }
+  function confirmedRetry() {
+    until(() => !editor.busy && !account.busy && page(b).settingsPage.connectionReady, signIn, "inline retry confirmation allows sign-in")
   }
   function late() {
     a.settings = Object.assign({}, latest, {oauthClientId: old.oauthClientId, oauthPort: old.oauthPort}); b.settings = a.settings
@@ -150,16 +165,22 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     staged = Path(tmp) / "plugin"
     shutil.copytree(plugin, staged, ignore=shutil.ignore_patterns(".git", "target", "__pycache__", ".ruff_cache"))
     (staged / "bin/settings-editor.py").write_text(EDITOR)
-    run = harness.Run(harness.test_host(), SHELL, plugin=staged, fakebin={"reflection-helper": HELPER})
-    try:
-        run.run(timeout=20)
-        calls = [json.loads(line) for line in (run.out / "calls").read_text().splitlines()]
-        logins = [args for args in calls if args[0] == "auth-login"]
-        expected = [["auth-login", "--address", "next", "--client-id", "second", "--port", "48991"]]
-        observed = {tuple(args[1:5]) for args in calls}
-        allowed = {("--address", "old", "--client-id", "first"), ("--address", "next", "--client-id", "second")}
-        if not run.ok or logins != expected or observed != allowed or run.host_commands():
-            sys.exit(f"{run.log}\nObserved synthetic helper calls: {calls}")
-        print("PASS: delayed settings reflection and synthetic OAuth helper")
-    finally:
-        run.cleanup()
+    for timing in ("immediate", "delayed"):
+        run = harness.Run(harness.test_host(), SHELL, plugin=staged, fakebin={"reflection-helper": HELPER})
+        try:
+            run.env["FOAMY_RETRY_TIMING"] = timing
+            run.run(timeout=20)
+            opened = [json.loads(line) for line in (run.out / "opened").read_text().splitlines()]
+            expected_draft = {"zendeskAddress": "old", "oauthClientId": "first", "oauthPort": "48991"}
+            if len(opened) < 2 or opened[1]["values"] != expected_draft:
+                sys.exit(f"The reopened editor must receive the values reported by the host ({timing} retry)")
+            calls = [json.loads(line) for line in (run.out / "calls").read_text().splitlines()]
+            logins = [args for args in calls if args[0] == "auth-login"]
+            expected = [["auth-login", "--address", "next", "--client-id", "second", "--port", "48991"]]
+            observed = {tuple(args[1:5]) for args in calls}
+            allowed = {("--address", "old", "--client-id", "first"), ("--address", "next", "--client-id", "second")}
+            if not run.ok or logins != expected or observed != allowed or run.host_commands():
+                sys.exit(f"{run.log}\nObserved synthetic helper calls: {calls}")
+            print(f"PASS: {timing} retry uses the host draft and confirmed OAuth helper arguments")
+        finally:
+            run.cleanup()
