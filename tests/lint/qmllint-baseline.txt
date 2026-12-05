@@ -3,9 +3,7 @@
 # only to drop fixed entries or after reviewing every added one; never to pass a check.
 InboxView.qml: block-scope-var-declaration: var declaration in block scope is hoisted to function scope | var email = ZendeskAccount.user && ZendeskAccount.user.email ? ZendeskAccount.user.email : ""
 Panel.qml: id-shadows-member: Id for object FoamyPopup shadows property "popup". Rename one or the other. | var view = popup.ensureBody()
-Panel.qml: id-shadows-member: Id for object FoamyPrefsQueue shadows property "prefs". Rename one or the other. | visible: opened || TicketStore.withinSchedule || prefs.value("scheduleOutsideMode") !== "hide"
 Panel.qml: id-shadows-member: Note: Id defined here | id: popup
-Panel.qml: id-shadows-member: Note: Id defined here | id: prefs
 Panel.qml: missing-property: Member "body" not found on type "QObject" | font.pixelSize: Style.font.body
 Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | fixedWidth: root.bar && root.bar.vertical ? -1 : Math.max(Style.bar.iconSlot, barContent.implicitWidth + Style.bar.iconSlot - Style.bar.iconCanvas)
 Panel.qml: missing-property: Member "iconCanvas" not found on type "QObject" | width: Style.bar.iconCanvas

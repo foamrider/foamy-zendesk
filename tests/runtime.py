@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 plugin = Path(__file__).resolve().parents[1]
 # The sibling checkout, else the usual one (a worktree has no sibling kit).
@@ -71,10 +72,42 @@ ShellRoot {
   // What the "big" stand-in says of ticket 9301 (steps 33 to 35): its first
   // comment, then a change whose comments are "deferred", then those comments.
   property string bigChange: ""
-  // The saved address (steps 80 to 85), and what the address field showed
-  // after a key typed while a sign-in waited (steps 81 and 82).
   property string savedAddress: ""
-  property string typedWhileWaiting: ""
+  // Each real editor process records its stdin and waits for its numbered reply.
+  FileView { id: editorRequests; path: Quickshell.env("FOAMY_OUT") + "/editor.requests"; blockAllReads: true; printErrors: false }
+  FileView { id: editorReply; path: Quickshell.env("FOAMY_OUT") + "/editor.reply"; blockWrites: true; printErrors: false }
+  property int editorIndex: 0
+  property int editorSaves: 0
+  property string settingsBefore: ""
+  readonly property var editorCases: [
+    { section: "connection", result: "save", output: '{"oauthPort":""}' },
+    { section: "connection", result: "cancel", output: "" },
+    { section: "connection", result: "unchanged", output: "{}" },
+    { section: "connection", result: "invalid", output: "{" },
+    { section: "connection", result: "invalid", output: '{"oauthClientId":"--help","zendeskAddress":"partial"}' },
+    { section: "connection", result: "invalid", output: '{"oauthPort":"80","zendeskAddress":"partial"}' },
+    { section: "schedule", result: "invalid", output: '{"scheduleEnabled":true,"zendeskAddress":"wrong-section"}' },
+    { section: "schedule", result: "invalid", output: '{"scheduleWednesday":"09:00-16:00","unknownKey":true}' },
+    { section: "schedule", result: "stale", output: '{"scheduleWednesday":"09:00-16:00"}' },
+    { section: "schedule", result: "refused", output: '{"scheduleWednesday":"09:00-16:00","scheduleOutsideMode":"mute"}' },
+    { section: "schedule", result: "save", output: '{"scheduleWednesday":"09:00-16:00","scheduleOutsideMode":"mute"}' },
+    { section: "connection", result: "closed", output: '{"zendeskAddress":"umbrella","oauthClientId":"other-client","oauthPort":"48002"}' }
+  ]
+  readonly property var editorCase: editorCases[editorIndex]
+  function editButton(page) { return shell.find(page, editorCase.section === "connection" ? "editConnection" : "editSchedule"); }
+  function editorLog() {
+    editorRequests.reload();
+    var lines = editorRequests.text().trim();
+    return lines ? lines.split("\n") : [];
+  }
+  function checkEditorRequest() {
+    var request = JSON.parse(editorLog()[editorIndex]);
+    var keys = editorCase.section === "connection" ? ["zendeskAddress", "oauthClientId", "oauthPort"] :
+        ["scheduleEnabled", "scheduleOutsideMode", "scheduleMonday", "scheduleTuesday", "scheduleWednesday", "scheduleThursday", "scheduleFriday", "scheduleSaturday", "scheduleSunday"];
+    return check(Object.keys(request).sort().join() === "language,section,values" && request.language === "no" && request.section === editorCase.section
+                 && Object.keys(request.values).sort().join() === keys.sort().join() && keys.every(function(key) { return request.values[key] === one.prefs.value(key); }),
+                 "the editor receives only the saved " + editorCase.section + " settings and selected language: " + JSON.stringify(request));
+  }
   // Step 9's parts, each after the frames of the last: a tall ticket opened,
   // the ticket below it clicked, its place checked.
   property int anchorPhase: 0
@@ -345,12 +378,11 @@ ShellRoot {
     case 82: return [function() { return checked() && account.state !== "waiting"; }, 10000, "the sign-in from Settings ended"];
     case 84: return [function() { return account.loginProcess.running; }, 10000, "the sign-in to cancel started"];
     case 85: return [function() { return !account.busy && account.state === "signed_out"; }, 10000, "the cancelled sign-in ended"];
-    // The settings page's glide (FoamyMotion.slider) has ended.
-    case 90:
-    case 91:
-    case 92: return [function() { return isNaN(one.popup.bodyItem.settingsPage.wheel.destination); }, 10000, "the Zendesk section was scrolled into view"];
-    // Both CLI saves failed, and the account checks that their values asked for ended.
-    case 93: return [function() { return !one.prefs.busy && checked(); }, 10000, "the held save and the address after it ended"];
+    case 88: return [function() { return checked() && one.opened && one.popup.bodyItem.editingSettings; }, 10000, "Settings ready for the next editor"];
+    case 89: return [function() { return shell.onPage(one.popup.bodyItem.settingsPage, shell.editButton(one.popup.bodyItem.settingsPage)); }, 10000, "editor button scrolled into view"];
+    case 90: return [function() { return shell.editorLog().length === shell.editorIndex + 1; }, 10000, "the fake editor received its stdin request"];
+    case 91: return [function() { return !account.editor.busy && checked(); }, 10000, "the editor reply settled"];
+    case 93: return [function() { return !one.prefs.busy && checked(); }, 10000, "the held Check every save ended"];
     case 94: return [function() { return Kit.FoamyPalette.error.toString() === "#a54242" && Commons.Color.urgent.toString() === "#a54242"; }, 10000, "the dim red theme was read"];
     case 96: return [function() { return Kit.FoamyPalette.lightTheme && Kit.FoamyPalette.warning.toString() === "#df8e1d" && Commons.Color.background.toString() === "#eff1f5"; }, 10000, "the light theme was read"];
     case 101: return [function() { return !one.wide; }, 10000, "Small was saved"];
@@ -428,6 +460,7 @@ ShellRoot {
   }
   MockBar {
     id: bar
+    layoutConfig: ({right: [Object.assign({id: "foamy.zendesk"}, shell.entry)]})
     onSavedChanged: if (saved.length) shell.entry = saved[saved.length - 1].settings
   }
   Component.onCompleted: {
@@ -700,8 +733,8 @@ ShellRoot {
       toggle.clicked();
       var grouping = shell.find(view.settingsPage, "groupWaitingToggle");
       if (!check(grouping && grouping.checked && store.groupWaiting, "grouping waiting tickets is on by default")) return;
-      // Signed in: the connection fields step aside.
-      if (!check(!shell.find(view.settingsPage, "addressField").visible && shell.find(view.settingsPage, "accountButton").text === "Sign out",
+      var edit = shell.find(view.settingsPage, "editConnection");
+      if (!check((!edit || !edit.visible || !edit.active) && shell.find(view.settingsPage, "accountButton").text === "Sign out",
                  "signed in, the Zendesk section shows the account and Sign out")) return;
       view.settingsPage.back();
       if (!check(!view.editingSettings && view.list.visible && store.groupWaiting, "back returns to the inbox")) return;
@@ -879,16 +912,9 @@ ShellRoot {
       if (!check(!footer.visible && view.list.anchors.bottom === view.bottom, "signed out, there is no footer")) return;
       view.editingSettings = true;
       var signIn = shell.find(view.settingsPage, "accountButton");
-      if (!check(shell.find(view.settingsPage, "addressField").visible && signIn.text === "Sign in", "signed out, the connection fields are back")) return;
-      // Typed but not saved yet (no Enter, focus never left): Sign in still works.
-      var typed = function(name, text) { var field = shell.find(view.settingsPage, name); field.dirty = true; field.field.text = text; };
-      typed("clientIdField", "other-client");
-      typed("portField", "80");
-      if (!check(!signIn.actionEnabled, "an invalid port keeps Sign in off")) return;
-      typed("portField", "48000");
-      if (!check(signIn.actionEnabled && one.prefs.value("oauthClientId") === "foamy-test", "Sign in enables from typed values")) return;
-      // Sign in saves the fields first (the test stops short of opening a browser).
-      if (!check(view.settingsPage.saveConnection() && one.prefs.value("oauthClientId") === "other-client" && account.port === 48000, "typed connection fields save")) return;
+      var edit = shell.find(view.settingsPage, "editConnection");
+      if (!check(edit && edit.visible && edit.active && signIn.active && signIn.text === "Sign in",
+                 "signed out, Settings offers Edit connection and Sign in with the saved connection")) return;
       // Desktop notifications: off by default, then quiet while the inbox is open.
       var notifyMenu = shell.find(view.settingsPage, "notify");
       if (!check(notifyMenu && notifyMenu.value === "off" && store.notify === "off", "notifications are off by default")) return;
@@ -1914,30 +1940,22 @@ ShellRoot {
     case 80:
       var page = view.settingsPage;
       shell.toAccount(page);
-      var address = shell.find(page, "addressField");
+      var edit = shell.find(page, "editConnection");
       var signIn = shell.find(page, "accountButton");
       shell.savedAddress = one.prefs.value("zendeskAddress");
-      if (!check(shell.onPage(page, signIn) && shell.onPage(page, address) && address.field.text === shell.savedAddress && account.address === shell.savedAddress,
-                 "signed out, Sign in and the address field with the saved address are on screen")) return;
+      if (!check(shell.onPage(page, signIn) && edit.active && account.address === shell.savedAddress,
+                 "signed out, Edit connection is available and Sign in uses the saved address")) return;
       ev.mouseClick(signIn, signIn.width / 2, signIn.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
       if (!check(account.state === "waiting", "a click on Sign in starts the sign-in (" + account.state + ")")) return;
       break;
     case 81:
-      // While it waits in the browser: a real click into the address field
-      // and a key, then the sign-in finishes.
-      var address = shell.find(view.settingsPage, "addressField");
-      ev.mouseClick(address.field, address.field.width / 2, address.field.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      ev.keyClick(Qt.Key_X, Qt.NoModifier, -1);
-      shell.typedWhileWaiting = address.field.text;
+      var edit = shell.find(view.settingsPage, "editConnection");
+      if (!check(!edit.visible || !edit.active, "connection editing is unavailable while Sign in waits for the browser")) return;
       loginRelease.setText("go\n");
       break;
     case 82:
       if (!check(account.signedIn && account.user && account.user.name === "Waited" && one.prefs.value("zendeskAddress") === shell.savedAddress && account.address === shell.savedAddress,
-                 "a key typed into the address field while the sign-in waits is not saved when it ends, and the user who signed in stays signed in ("
-                 + account.state + ", " + JSON.stringify(account.user) + ", saved address " + one.prefs.value("zendeskAddress") + ")")) return;
-      // A field that takes no key while the sign-in waits has no draft to
-      // save when the browser takes the focus either.
-      if (!check(shell.typedWhileWaiting === shell.savedAddress, "the address field takes no key while the sign-in waits (" + shell.typedWhileWaiting + ")")) return;
+                 "the browser sign-in completes for the saved address and keeps the user who signed in")) return;
       // Then Sign in and Cancel: this stand-in waits until it is stopped.
       account.helperCommand = function(args) {
         return shell.fake(args[0] === "auth-login" ? "stopped" : "now", { ok: true, state: "signed_out" });
@@ -1949,7 +1967,7 @@ ShellRoot {
       var page = view.settingsPage;
       shell.toAccount(page);
       var signIn = shell.find(page, "accountButton");
-      if (!check(shell.onPage(page, signIn) && shell.onPage(page, shell.find(page, "addressField")), "signed out again, Sign in and the address field are on screen")) return;
+      if (!check(shell.onPage(page, signIn) && shell.find(page, "editConnection").active, "signed out again, Sign in and Edit connection are available")) return;
       ev.mouseClick(signIn, signIn.width / 2, signIn.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
       break;
     case 84:
@@ -1957,12 +1975,7 @@ ShellRoot {
       ev.mouseClick(cancel, cancel.width / 2, cancel.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
       break;
     case 85:
-      // Cancelled, the address field takes typing again; Esc drops the draft.
-      var address = shell.find(view.settingsPage, "addressField");
-      ev.mouseClick(address.field, address.field.width / 2, address.field.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      ev.keyClick(Qt.Key_X, Qt.NoModifier, -1);
-      if (!check(address.editing && address.field.text === shell.savedAddress + "x", "after Cancel the address field takes typing again (" + address.field.text + ")")) return;
-      ev.keyClick(Qt.Key_Escape, Qt.NoModifier, -1);
+      if (!check(shell.find(view.settingsPage, "editConnection").active, "Cancel makes Edit connection available again")) return;
       // A widget without a bar entry: its settings queue refuses every save.
       one.moduleName = "";
       view.settingsPage.resetScroll();
@@ -1982,14 +1995,8 @@ ShellRoot {
       ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1);
       if (!check(JSON.stringify(shell.refused) === JSON.stringify([["panelWidth", "standard"]]), "the queue refuses the pick of Small (" + JSON.stringify(shell.refused) + ")")) return;
       if (!check(size.shownValue === "wide", "a refused pick shows the saved size again at once (shows " + size.shownValue + ")")) return;
-      // The schedule on, so that Outside the schedule shows too.
-      one.moduleName = "foamy.zendesk";
-      one.prefs.save("scheduleEnabled", true);
-      one.moduleName = "";
-      // The other three dropdowns, each picked as its list picks (select()):
-      // the queue refuses the pick, and the dropdown shows the saved value
-      // again at once. Check every saves its choice as a number.
-      for (var linked of [["notify", String], ["scheduleOutsideMode", String], ["refreshSeconds", Number]]) {
+      // The other inline dropdowns also restore refused values; Check every saves a number.
+      for (var linked of [["notify", String], ["refreshSeconds", Number]]) {
         var dropdown = shell.find(view.settingsPage, linked[0]);
         var savedValue = dropdown.value;
         var picked = dropdown.options.map(function(option) { return dropdown.optionValue(option); }).find(function(value) { return value !== savedValue; });
@@ -1999,121 +2006,98 @@ ShellRoot {
         if (!check(JSON.stringify(shell.refused) === JSON.stringify([[linked[0], linked[1](picked)]]), "the queue refuses the pick of " + picked + " in " + linked[0] + " (" + JSON.stringify(shell.refused) + ")")) return;
         if (!check(dropdown.shownValue === savedValue, "a refused pick in " + linked[0] + " shows the saved value again at once (shows " + dropdown.shownValue + ", saved " + savedValue + ")")) return;
       }
-      // Wednesday's saved range.
       one.moduleName = "foamy.zendesk";
+      // An older host entry may contain a numeric port outside the usable range.
+      one.prefs.save("oauthPort", "65536");
       one.prefs.save("scheduleWednesday", "08:00-16:00");
+      one.prefs.save("scheduleOutsideMode", "hide");
       break;
     case 88:
-      var wednesday = shell.find(view.settingsPage, "scheduleWednesday");
-      if (!check(wednesday && shell.find(wednesday, "fromTime").text === "08:00", "Settings shows Wednesday's saved range")) return;
-      one.moduleName = "";
-      view.settingsPage.ensureVisible(wednesday);
+      var page = view.settingsPage;
+      var edit = shell.editButton(page);
+      if (!check(edit && edit.visible && edit.active, "Settings offers the " + shell.editorCase.section + " editor")) return;
+      page.ensureVisible(edit);
       break;
     case 89:
-      // A new From time, typed and sent with Return, is refused: the row
-      // shows the saved 08:00 again at once, not the unsaved 09:00.
-      var from = shell.find(shell.find(view.settingsPage, "scheduleWednesday"), "fromTime");
-      if (!check(shell.onPage(view.settingsPage, from), "Wednesday's From time is on screen")) return;
-      ev.mouseClick(from, from.width / 2, from.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      ev.keyClick(Qt.Key_A, Qt.ControlModifier, -1);
-      for (var c of "09:00") ev.keyClickChar(c, Qt.NoModifier, -1);
-      shell.refused = [];
-      ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1);
-      if (!check(JSON.stringify(shell.refused) === JSON.stringify([["scheduleWednesday", "09:00-16:00"]]), "the queue refuses Wednesday's new range (" + JSON.stringify(shell.refused) + ")")) return;
-      if (!check(from.text === "08:00", "a refused range shows the saved range again at once (From shows " + from.text + ")")) return;
-      one.moduleName = "foamy.zendesk";
-      // The connection fields next. The page follows the item it scrolls
-      // to for a moment as it grows (the error line just came back): hand
-      // that to the Zendesk section.
-      view.settingsPage.ensureVisible(shell.find(view.settingsPage, "zendeskSection"));
+      var edit = shell.editButton(view.settingsPage);
+      ev.mouseClick(edit, edit.width / 2, edit.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
       break;
     case 90:
-      // In each connection field a new value, typed and sent with Return,
-      // is refused: the field shows the saved value again at once, not the
-      // unsaved text, and the same text, typed again, is sent again.
-      var page = view.settingsPage;
-      one.moduleName = "";
-      for (var connection of [["addressField", "zendeskAddress", "umbrella"], ["clientIdField", "oauthClientId", "other-client-2"], ["portField", "oauthPort", "48002"]]) {
-        var field = shell.find(page, connection[0]);
-        var savedText = one.prefs.value(connection[1]);
-        if (!check(shell.onPage(page, field) && field.field.text === savedText && savedText !== connection[2],
-                   connection[0] + " is on screen and shows the saved " + savedText + " (on screen: " + shell.onPage(page, field) + ", shows " + field.field.text + ")")) return;
-        for (var attempt of ["once", "again"]) {
-          ev.mouseClick(field.field, field.field.width / 2, field.field.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-          ev.keyClick(Qt.Key_A, Qt.ControlModifier, -1);
-          for (var c of connection[2]) ev.keyClickChar(c, Qt.NoModifier, -1);
-          shell.refused = [];
-          ev.keyClick(Qt.Key_Return, Qt.NoModifier, -1);
-          if (!check(JSON.stringify(shell.refused) === JSON.stringify([[connection[1], connection[2]]]), connection[0] + " sends " + connection[2] + " " + attempt + " and the queue refuses it (" + JSON.stringify(shell.refused) + ")")) return;
-          if (!check(field.field.text === savedText, "a refused " + connection[0] + " shows the saved " + savedText + " again at once (shows " + field.field.text + ")")) return;
-        }
+      if (!shell.checkEditorRequest()) return;
+      if (!check(!one.opened, "launching the external editor dismisses its popup")) return;
+      if (shell.editorCase.result === "stale") {
+        two.prefs.save("scheduleWednesday", "07:00-15:00");
+        if (!check(one.prefs.value("scheduleWednesday") === "07:00-15:00", "another panel changed Wednesday while the editor was open")) return;
+      } else if (shell.editorCase.result === "closed") {
+        two.openSettings();
+        var page = two.popup.bodyItem.settingsPage;
+        if (!check(!one.opened && two.opened && !shell.find(page, "accountButton").active && !shell.find(page, "editConnection").active,
+                   "the shell can close Settings and open them on another monitor, with sign-in and duplicate editing blocked")) return;
+        var toggle = shell.find(page, "hideReadToggle");
+        var before = toggle.checked;
+        toggle.clicked();
+        if (!check(toggle.checked !== before, "an unrelated display setting still saves while the editor waits")) return;
+      } else if (shell.editorCase.result === "refused") {
+        // The host has withdrawn its inline write capability since launch.
+        shell.inlineSaves = bar.shell;
+        bar.shell = null;
       }
-      // The bar entry back, a save the queue takes (of the saved address,
-      // so nothing changes) clears the page's error line: the next step
-      // sees the error that Sign in brings.
-      one.moduleName = "foamy.zendesk";
-      one.prefs.save("zendeskAddress", one.prefs.value("zendeskAddress"));
-      page.ensureVisible(shell.find(page, "zendeskSection"));
+      shell.settingsBefore = JSON.stringify(shell.entry);
+      shell.editorSaves = bar.saved.length;
+      editorReply.setText(JSON.stringify({ id: shell.editorIndex, output: shell.editorCase.output }));
       break;
     case 91:
-      // A new address typed, then a click on Sign in: the queue refuses the
-      // address, so the sign-in does not start (it would use the saved
-      // address). The field shows the saved address again, the page the
-      // save error.
-      var page = view.settingsPage;
-      var address = shell.find(page, "addressField");
-      var signIn = shell.find(page, "accountButton");
-      var saveError = shell.find(page, "settingsErrorText");
-      var savedAddress = one.prefs.value("zendeskAddress");
-      if (!check(shell.onPage(page, address) && shell.onPage(page, signIn) && !saveError.visible && account.state === "signed_out",
-                 "signed out, the address field and Sign in are on screen, with no save error (" + account.state + ", error " + saveError.text + ")")) return;
-      one.moduleName = "";
-      ev.mouseClick(address.field, address.field.width / 2, address.field.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      ev.keyClick(Qt.Key_A, Qt.ControlModifier, -1);
-      for (var c of "umbrella") ev.keyClickChar(c, Qt.NoModifier, -1);
-      shell.refused = [];
-      ev.mouseClick(signIn, signIn.width / 2, signIn.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      if (!check(JSON.stringify(shell.refused) === JSON.stringify([["zendeskAddress", "umbrella"]]), "Sign in sends the typed address and the queue refuses it (" + JSON.stringify(shell.refused) + ")")) return;
-      if (!check(account.state === "signed_out" && !account.loginProcess.running, "a sign-in whose address was refused does not start (" + account.state + ")")) return;
-      if (!check(address.field.text === savedAddress, "the address field shows the saved " + savedAddress + " again (shows " + address.field.text + ")")) return;
-      if (!check(one.prefs.error !== "" && saveError.visible && saveError.text === Kit.FoamyI18n.t(one.prefs.error),
-                 "the settings page shows the save error (" + one.prefs.error + "; shows " + saveError.text + ")")) return;
-      one.moduleName = "foamy.zendesk";
-      page.ensureVisible(shell.find(page, "zendeskSection"));
+      var result = shell.editorCase.result;
+      var expected = JSON.parse(shell.settingsBefore);
+      if (result === "save" || result === "closed") {
+        Object.assign(expected, JSON.parse(shell.editorCase.output));
+        if (!check(bar.saved.length === shell.editorSaves + 1 && bar.saved[bar.saved.length - 1].id === "foamy.zendesk",
+                   "the " + shell.editorCase.section + " edit makes one host update")) return;
+        if (result === "closed") {
+          if (!check(!one.opened && account.address === "umbrella" && account.clientId === "other-client" && account.port === 48002,
+                     "all connection changes applied after closing the launching popup")) return;
+          two.close();
+        }
+      } else {
+        if (!check(bar.saved.length === shell.editorSaves, result + " editor reply made no host write")) return;
+        var errors = { invalid: "Couldn't open or read the settings editor.", stale: "Settings changed while the editor was open. Open it again.",
+                       refused: "Couldn't save the setting." };
+        var expectedError = errors[result] ? Kit.FoamyI18n.t(errors[result]) : "";
+        one.openSettings();
+        var shownError = one.popup.bodyItem.settingsPage.error;
+        if (!check(shownError === expectedError, result + " editor reply shows the expected message (" + shownError + ")")) return;
+        if (result === "refused") bar.shell = shell.inlineSaves;
+      }
+      if (!one.opened) one.openSettings();
+      var savedKeys = Object.keys(shell.entry).sort();
+      if (!check(savedKeys.join() === Object.keys(expected).sort().join() && savedKeys.every(function(key) { return shell.entry[key] === expected[key]; }),
+                 result + " editor reply preserves every other setting (" + JSON.stringify(shell.entry) + ")")) return;
+      if (shell.editorIndex + 1 < shell.editorCases.length) {
+        shell.editorIndex++;
+        shell.step = 88;
+      }
       break;
     case 92:
-      // Without the inline save the queue saves through the CLI, one save at
-      // a time; the fake omarchy holds the first. A new Check every choice
-      // is saved first, and the new address that a click on Sign in sends
-      // waits behind it. The sign-in does not start: it would use the saved
-      // address.
-      var page = view.settingsPage;
-      var address = shell.find(page, "addressField");
-      var signIn = shell.find(page, "accountButton");
-      var every = shell.find(page, "refreshSeconds");
-      var savedEvery = every.value;
-      var picked = every.options.map(function(option) { return every.optionValue(option); }).find(function(value) { return value !== savedEvery; });
-      if (!check(shell.onPage(page, address) && shell.onPage(page, signIn) && picked !== undefined && account.state === "signed_out",
-                 "signed out, the address field and Sign in are on screen, and Check every has an option other than the saved " + savedEvery)) return;
+      // The inline dropdown can still use the CLI. Authentication must wait
+      // until this save settles, including when the command fails.
+      // Restore the inbox display before the following ticket contrast checks.
+      shell.find(view.settingsPage, "hideReadToggle").clicked();
+      var every = shell.find(view.settingsPage, "refreshSeconds");
+      var picked = every.options.map(function(option) { return every.optionValue(option); }).find(function(value) { return value !== every.value; });
       shell.inlineSaves = bar.shell;
       bar.shell = null;
       omarchyMode.setText("hold\n");
-      every.select(picked);
-      if (!check(one.prefs.saving, "without the inline save Check every is saved through the CLI")) return;
-      ev.mouseClick(address.field, address.field.width / 2, address.field.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      ev.keyClick(Qt.Key_A, Qt.ControlModifier, -1);
-      for (var c of "umbrella") ev.keyClickChar(c, Qt.NoModifier, -1);
       shell.refused = [];
-      ev.mouseClick(signIn, signIn.width / 2, signIn.height / 2, Qt.LeftButton, Qt.NoModifier, -1);
-      if (!check(shell.refused.length === 0 && one.prefs.busy && one.prefs.value("zendeskAddress") !== "umbrella",
-                 "the address that Sign in sends waits behind the held save (" + JSON.stringify(shell.refused) + ", saved " + one.prefs.value("zendeskAddress") + ")")) return;
-      if (!check(account.state === "signed_out" && !account.loginProcess.running, "a sign-in whose address waits to be saved does not start (" + account.state + ")")) return;
-      // The held save fails, then the address after it (step 93 waits).
+      every.select(picked);
+      if (!check(one.prefs.saving && !shell.find(view.settingsPage, "accountButton").active,
+                 "Sign in waits while Check every saves through the CLI")) return;
       omarchyRelease.setText("go\n");
       break;
     case 93:
       bar.shell = shell.inlineSaves;
       omarchyMode.setText("");
+      if (!check(shell.refused.length === 1 && shell.refused[0][0] === "refreshSeconds" && view.settingsPage.error !== "",
+                 "a failed CLI dropdown save appears in Settings")) return;
       // Steps 93 to 103 switch the theme live (applyTheme).
       themeFile.reload();
       shell.savedTheme = themeFile.text();
@@ -2297,6 +2281,39 @@ done
 exit 1
 """
 
+# The parent launches the staged editor by its real plugin path. Each request
+# remains pending until the shell has exercised the UI and released that reply.
+FAKE_EDITOR = r"""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+assert sys.flags.isolated and len(sys.argv) == 1
+out = Path(os.environ["FOAMY_OUT"])
+line = sys.stdin.buffer.readline(4097)
+assert line.endswith(b"\n") and len(line) <= 4096
+log = out / "editor.requests"
+with log.open("a+b") as stream:
+    stream.seek(0)
+    index = len(stream.readlines())
+    stream.write(line)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    try:
+        reply = json.loads((out / "editor.reply").read_text())
+    except FileNotFoundError:
+        reply = {}
+    if reply.get("id") == index:
+        if reply["output"]:
+            print(reply["output"])
+        break
+    time.sleep(0.02)
+else:
+    sys.exit("the shell did not release the editor")
+"""
+
 # The read file the "broken" account names (steps 22 to 24): it holds a
 # marker but can't be read. Write-only, so an atomic save could still replace
 # it (a file that can't be written can't be). Root reads it anyway, so the
@@ -2306,10 +2323,14 @@ if os.geteuid() == 0:
     print("FAIL: run tests/runtime.py as a normal user; root can read a write-only file")
     sys.exit(1)
 
+staging = TemporaryDirectory(prefix="foamy-zendesk-editor-fixture-")
+staged_plugin = Path(staging.name) / "plugin"
+shutil.copytree(plugin, staged_plugin, ignore=shutil.ignore_patterns(".git", "target", "__pycache__", ".ruff_cache"))
+(staged_plugin / "bin/settings-editor.py").write_text(FAKE_EDITOR)
 run = harness.Run(
     harness.test_host(),
     SHELL,
-    plugin=plugin,
+    plugin=staged_plugin,
     prefix="foamy-zendesk-runtime-",
     fakebin={"xdg-open": FAKE_OPENER, "omarchy": FAKE_OMARCHY},
 )
@@ -2359,3 +2380,4 @@ finally:
     if broken.exists():
         broken.chmod(0o600)
     run.cleanup()
+    staging.cleanup()

@@ -22,6 +22,7 @@ run() {
   "$@" || status=1
 }
 skip() { echo "SKIP $*"; }
+run /usr/bin/python3 -IB tests/test_settings_editor.py Protocol
 run node --test tests/model.test.cjs tests/text.test.cjs tests/i18n.test.cjs
 if ((ci || fast)); then
   skip "the kit's preview/i18n_runtime.py and tests/runtime.py: offscreen Quickshell"
@@ -30,6 +31,8 @@ else
   kit=${FOAMY_KIT:-../foamy-kit}
   [ -d "$kit" ] || kit=$HOME/GitHub/Personal/foamy-kit
   run python3 "$kit/preview/i18n_runtime.py" .
+  run /usr/bin/python3 -IB tests/test_settings_editor.py Widgets
+  run python3 tests/reflection.py
   run python3 tests/runtime.py
   run python3 tests/lifecycle.py
 fi
