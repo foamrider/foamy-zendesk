@@ -47,13 +47,15 @@ ShellRoot {
   id: shell
   readonly property var account: Plugin.ZendeskAccount
   readonly property var editor: account.editor
-  readonly property var old: ({ zendeskAddress: "old", oauthClientId: "first", oauthPort: "48991", future: 42 })
+  readonly property var old: Object.assign({zendeskAddress:"old", oauthClientId:"first", oauthPort:"48991", future:42},
+                                           scenario.startsWith("publication-") ? {notify:"off"} : {})
   readonly property var desired: ({ zendeskAddress: "next", oauthClientId: "second", oauthPort: "48002" })
   readonly property var retried: Object.assign({}, desired, {oauthPort: old.oauthPort})
   readonly property var a: first.item
   readonly property var b: second.item
   readonly property var prior: ({zendeskAddress:"prior", oauthClientId:"third", oauthPort:"49000"})
   // The host publishes one layout for this entry. Each monitor can receive its copy later.
+  readonly property string scenario: Quickshell.env("REFLECTION_CASE")
   property var stored: old
   property bool holdLayout: Quickshell.env("REFLECTION_CASE") === "late-layout"
   property var published: holdLayout ? old : stored
@@ -122,6 +124,9 @@ ShellRoot {
     a.prefs.reflectTimeoutMs = 200
     b.prefs.reflectTimeoutMs = 200
     switch (Quickshell.env("REFLECTION_CASE")) {
+    case "publication-editor": case "publication-toggle": case "publication-conflict":
+    case "publication-survivor": case "publication-coalesced": case "publication-picks": case "publication-timeout": case "publication-toggle-timeout": case "publication-retire":
+      publicationRace(); break
     case "late-layout":
       b.settings = Object.assign({}, old, desired)
       edit(a, "connection", desired, delayedLayout); break
@@ -161,6 +166,109 @@ ShellRoot {
     case "replacement": case "replacement-connection": edit(a, "connection", desired, replacePending); break
     case "port": invalidPort("80"); break
     default: edit(a, "connection", desired, ordinary)
+    }
+  }
+  // The writer sees the new entry while both public PluginBarApi objects still
+  // carry the old layout. Release that publication only after the user action.
+  function injectNewer() {
+    holdLayout = true
+    const changes = {notify: "all", future: 73}
+    if (scenario === "publication-conflict") changes.scheduleMonday = "08:00-16:00"
+    stored = Object.assign({}, old, changes)
+    a.settings = stored
+    b.settings = stored
+    check(barA.layoutConfig.tray[0].notify === "off" && a.settings.notify === "all",
+          "fixture did not hold the public layout during writer delivery")
+  }
+  function publicationRace() {
+    if (scenario === "publication-coalesced") {
+      // The next layout coalesces our accepted pick and a newer host change.
+      holdLayout = true
+      page(b).saveRequested("notify", "mine")
+      check(writes === 1 && stored.notify === "mine", "first pick was not accepted synchronously")
+    }
+    if (["publication-toggle", "publication-toggle-timeout", "publication-picks", "publication-coalesced"].includes(scenario)) {
+      injectNewer()
+      page(b).saveRequested("hideRead", true)
+      submitted()
+    } else {
+      draft.setText(JSON.stringify({scheduleMonday: "09:00-17:00"}))
+      editor.open("schedule", b.prefs)
+    }
+  }
+  Connections {
+    target: editor.windowProcess
+    // The transport clears busy immediately before it delivers the parsed delta.
+    function onBusyChanged() {
+      if (!editor.windowProcess.busy && scenario.startsWith("publication-"))
+        injectNewer()
+    }
+    function onFinished() {
+      if (scenario.startsWith("publication-")) Qt.callLater(submitted)
+    }
+  }
+  function submitted() {
+    const before = scenario === "publication-coalesced" ? 1 : 0
+    check(writes === before, "a whole-entry write reached the host before layout publication")
+    if (scenario === "publication-retire") {
+      first.active = false
+      second.active = false
+      until(() => !account.settingsLeader, () => {
+        holdLayout = false
+        first.active = true
+        until(() => !editor.busy, () => {
+          check(!writes && !!editor.error, "retired editor wrote to its replacement or hid its failure")
+          done()
+        }, "retired editor finished")
+      }, "pending entry retired")
+    } else if (scenario.endsWith("-timeout")) {
+      until(() => scenario === "publication-toggle-timeout" ? !!page(b).settingsError : !editor.busy && !!editor.error, () => {
+        holdLayout = false
+        Qt.callLater(() => Qt.callLater(() => {
+          check(!writes, "expiry allowed a late whole-entry write")
+          if (scenario === "publication-toggle-timeout") {
+            page(b).retryRequested()
+            check(writes === 1 && stored.notify === "all" && stored.hideRead,
+                  "explicit retry did not preserve the new public entry")
+          }
+          done()
+        }))
+      }, "missing layout publication reported a save failure")
+    } else if (scenario === "publication-survivor") {
+      // A lagging handoff can redeliver the old value while a newer host edit
+      // supersedes the first. Neither panel copy authorizes a full-entry write.
+      b.settings = old
+      first.active = false
+      b.settings = Object.assign({}, old)
+      Qt.callLater(() => Qt.callLater(() => {
+        check(!writes, "the lagging survivor released a write against the old layout")
+        stored = Object.assign({}, stored, {notify: "mine"})
+        publish(before)
+      }))
+    } else publish(before)
+  }
+  function publish(before) {
+    holdLayout = false
+    if (scenario === "publication-picks") {
+      // A newer click on the same key may arrive before the deferred one drains.
+      page(b).saveRequested("hideRead", false)
+    }
+    if (scenario === "publication-conflict") {
+      until(() => !editor.busy, () => {
+        check(!!editor.error && !writes && stored.scheduleMonday === "08:00-16:00",
+              "a delayed draft overwrote a concurrent edit to the same day")
+        done()
+      }, "editor rejected stale fields after publication")
+    } else {
+      until(() => writes > before, () => {
+        check(writes === before + 1 && stored.future === 73 && stored.notify === (scenario === "publication-survivor" ? "mine" : "all") &&
+              (["publication-editor", "publication-survivor"].includes(scenario) ? stored.scheduleMonday === "09:00-17:00" :
+               stored.hideRead === (scenario !== "publication-picks")),
+              "the public entry lost an independent setting or the user's change")
+        b.settings = stored
+        if (a) a.settings = stored
+        until(() => !editor.busy && !editor.error, done, "write reflected")
+      }, "published layout released the user change")
     }
   }
   function delayedLayout() {
@@ -403,6 +511,15 @@ with TemporaryDirectory(prefix="foamy-zendesk-reflection-") as tmp:
     prior = ("--address", "prior", "--client-id", "third")
     failed = False
     for scenario, expected_login, allowed in (
+        ("publication-editor", [], {old}),
+        ("publication-toggle", [], {old}),
+        ("publication-conflict", [], {old}),
+        ("publication-timeout", [], {old}),
+        ("publication-toggle-timeout", [], {old}),
+        ("publication-coalesced", [], {old}),
+        ("publication-picks", [], {old}),
+        ("publication-survivor", [], {old}),
+        ("publication-retire", [], {old}),
         ("immediate", [list(new) + ["--port", "48991"]], {old, new}),
         ("delayed", [list(new) + ["--port", "48991"]], {old, new}),
         ("late-layout", [list(new) + ["--port", "48002"]], {old, new}),

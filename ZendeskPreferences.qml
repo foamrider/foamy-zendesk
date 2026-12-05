@@ -13,8 +13,8 @@ FoamyPrefsQueue {
   readonly property var writer: panels[0] || null
   property var hostSettings: writer ? writer.settings : ({})
   readonly property var reflected: Prefs.plain(hostSettings)
-  readonly property var entry: {
-    const layout = writer?.bar?.layoutConfig
+  readonly property var entry: layoutEntry(writer?.bar?.layoutConfig)
+  function layoutEntry(layout) {
     if (layout && moduleName) {
       for (const section of Commons.Util.barSections) {
         const entries = layout[section]
@@ -28,9 +28,9 @@ FoamyPrefsQueue {
     }
     return null
   }
-  // Before host injection or after the facade is withdrawn, the panel can
-  // still display its copy. Only a located entry can supply a full inline write.
-  bar: entry ? writer.bar : null
+  // A draining kit queue may still use its per-key CLI fallback. Only a
+  // published entry can supply its full-entry inline write.
+  bar: entry && !publicationPending ? writer.bar : null
   fields: Schema.fields
   // The bar publishes its normalized layout on a coalesced callback. Keep an
   // accepted patch across subsequent writes until the snapshot arrives.
@@ -42,6 +42,105 @@ FoamyPrefsQueue {
   // still carry the previous value while a new entry is being delivered.
   readonly property var confirmedConnection: entry && !outstanding.connection && matches("connection", entry, reflected) ? entry : null
   signal superseded(string section)
+
+  // Only a settings delivery to the current writer can open this window.
+  // Electing a lagging panel is not a delivery. Its copy never becomes the
+  // base of a write, even if it disagrees with a newly published layout.
+  property var beforePublication: null
+  readonly property bool publicationPending: beforePublication !== null
+  property Connections delivery: Connections {
+    target: queue.writer
+    function onSettingsChanged() {
+      const delivered = Prefs.plain(queue.writer.settings)
+      if (queue.entry && !queue.sameEntry(delivered)) {
+        if (!queue.beforePublication)
+          queue.beforePublication = {
+            writer: queue.writer,
+            entry: queue.entry
+          }
+      } else if (queue.beforePublication?.writer === queue.writer)
+        queue.beforePublication = null
+    }
+  }
+  property Connections publication: Connections {
+    target: queue.writer?.bar ?? null
+    function onLayoutConfigChanged() {
+      if (!queue.publicationPending)
+        return
+      const next = queue.layoutEntry(queue.writer.bar.layoutConfig)
+      if (!next || Prefs.equal(next, queue.beforePublication.entry))
+        return
+      // The host can coalesce an accepted pick and a newer outside edit
+      // into this publication. Only an unfinished CLI write can land later.
+      queue.pending = queue.current ? {
+        [queue.current.key]: queue.current.value
+      } : ({})
+      queue.beforePublication = null
+    }
+  }
+
+  function sameEntry(delivered) {
+    if (!matches("connection", entry, delivered))
+      return false
+    // Connection defaults may be empty or omitted on either side.
+    const comparable = Object.assign({
+      id: moduleName
+    }, delivered)
+    for (const key of Schema.connectionKeys)
+      comparable[key] = entry[key]
+    return Prefs.equal(entry, comparable)
+  }
+
+  // Coalesce ordinary picks by schema key, plus the one open editor. Keep
+  // deltas until the public layout and its dependent bindings have settled.
+  property var deferred: ({})
+  function afterPublication(key, action) {
+    if (!publicationPending && !publicationDeadline.running)
+      return action(true)
+    deferred = Object.assign({}, deferred, {
+      [key]: action
+    })
+    if (!publicationDeadline.running)
+      publicationDeadline.start()
+    return true
+  }
+
+  function finishPublication(ok) {
+    if (ok && publicationPending)
+      return
+    const actions = deferred
+    deferred = ({})
+    publicationDeadline.stop()
+    for (const key of Object.keys(actions)) {
+      if (ok && entry)
+        afterPublication(key, actions[key])
+      else
+        actions[key](false)
+    }
+  }
+
+  onPublicationPendingChanged: if (!publicationPending && publicationDeadline.running)
+    Qt.callLater(finishPublication, true)
+  property Timer publicationDeadline: Timer {
+    interval: queue.reflectTimeoutMs
+    onTriggered: queue.finishPublication(false)
+  }
+
+  function saveSetting(key, value) {
+    if (!publicationPending && !publicationDeadline.running || !Prefs.valid(fields, key, value))
+      return save(key, value)
+    return afterPublication(key, ok => {
+      if (ok)
+        return save(key, value)
+      error = "Couldn't save the setting."
+      lastFailed = {
+        key: key,
+        value: value
+      }
+      failed(key, value, error)
+      return false
+    })
+  }
 
   function editorValue(section, key) {
     const patch = outstanding[section]

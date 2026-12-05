@@ -328,7 +328,7 @@ Ui.Panel {
         wide: root.wide
         preferences: root.prefs.effectiveSettings
         prefsQueue: root.prefs
-        saving: root.prefs.busy
+        saving: root.prefs.busy || root.prefs.publicationDeadline.running
         settingsError: root.prefs.error !== "" ? FoamyI18n.t(root.prefs.error) : ""
         retryable: root.prefs.canRetry
         onCloseView: root.close()
@@ -336,9 +336,10 @@ Ui.Panel {
           root.switchPanel(direction)
         }
         onSaveRequested: function (key, value) {
-          root.prefs.save(key, value)
+          root.prefs.saveSetting(key, value)
         }
-        onRetryRequested: root.prefs.retry()
+        onRetryRequested: if (root.prefs.lastFailed)
+          root.prefs.saveSetting(root.prefs.lastFailed.key, root.prefs.lastFailed.value)
       }
     }
   }

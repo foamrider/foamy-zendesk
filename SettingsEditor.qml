@@ -90,7 +90,20 @@ QtObject {
       close()
       return
     }
-    const replaced = keys.concat(Object.keys(queue ? queue.outstanding[section] || {} : {}))
+    if (!queue) {
+      stale()
+      return
+    }
+    queue.afterPublication("editor", ok => {
+      if (ok)
+        submit(changes)
+      else
+        refuse(FoamyI18n.t("Couldn't save the setting."))
+    })
+  }
+
+  function submit(changes) {
+    const replaced = Object.keys(changes).concat(Object.keys(queue ? queue.outstanding[section] || {} : {}))
     if (!queue || queue.moduleName !== originalEntry || (editingConnection && (!connectionEditable || originalAuth !== authRevision)) || replaced.some(key => queue.editorValue(section, key) !== original[key])) {
       stale()
       return

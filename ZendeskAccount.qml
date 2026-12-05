@@ -85,6 +85,7 @@ QtObject {
   function leaveEntry(queue, panel) {
     queue.panels = queue.panels.filter(other => other !== panel)
     if (!queue.panels.length) {
+      queue.finishPublication(false)
       if (editor.queue === queue) {
         if (editor.awaiting)
           editor.stale()
