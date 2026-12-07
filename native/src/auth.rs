@@ -41,9 +41,10 @@ const REFRESH_WAIT: Duration = Duration::from_secs(15);
 const LOGOUT_WAIT: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 8 * 1024;
 /// Cap on `user.name`, `user.email` and tokens stored in the keyring record so
-/// the serialized JSON always stays well within `vault::MAX_SECRET` (64 KiB).
+/// the token fields and cached profile have bounded input sizes.
 const MAX_USER_TEXT: usize = 256;
 const MAX_TOKEN: usize = 16 * 1024;
+const ENCODED_PREFIX: &str = "v1:";
 
 pub struct Account<'a> {
     pub client_id: String,
@@ -210,7 +211,22 @@ fn tokens_from(reply: &Value, user: Option<&Value>) -> Result<Value, Failure> {
 }
 
 fn parse_record(raw: &str) -> Option<Value> {
-    let record: Value = serde_json::from_str(raw.trim()).ok()?;
+    let decoded;
+    let json = if let Some(encoded) = raw.strip_prefix(ENCODED_PREFIX) {
+        if raw.len() > crate::vault::MAX_STORED {
+            return None;
+        }
+        decoded = oauth::decode(encoded);
+        // Only accept our canonical encoding. A damaged escape must never
+        // silently change the token used to authenticate a request.
+        if oauth::encode(&decoded) != encoded {
+            return None;
+        }
+        &decoded
+    } else {
+        raw
+    };
+    let record: Value = serde_json::from_str(json.trim()).ok()?;
     text(&record, "access_token").map(|_| record)
 }
 
@@ -260,6 +276,21 @@ impl Account<'_> {
 
     fn stored(&self) -> Result<Option<Value>, Failure> {
         Ok(self.vault.get()?.as_deref().and_then(parse_record))
+    }
+
+    /// Keep JSON escapes away from the passwordless keyring's text parser.
+    fn store_record(&self, record: &Value) -> Result<(), Failure> {
+        let json = record.to_string();
+        if json.len() > crate::vault::MAX_STORED {
+            return Err(crate::vault::too_large());
+        }
+        let encoded = format!("{}{}", ENCODED_PREFIX, oauth::encode(&json));
+        // Preserve the full usable capacity for records that need no escaping.
+        // Plain JSON containing backslashes would be corrupted on restart.
+        if encoded.len() > crate::vault::MAX_STORED && !json.contains('\\') {
+            return self.vault.put(&json);
+        }
+        self.vault.put(&encoded)
     }
 
     /// Asks Zendesk to revoke the record's access token (best effort).
@@ -324,7 +355,7 @@ impl Account<'_> {
             Ok(Some(current)) if same_pair(&current, old) => {
                 // Not stored, the new pair is lost: revoke it. The stored one
                 // was spent at Zendesk, so this is an expired sign-in.
-                if let Err(failure) = self.vault.put(&record.to_string()) {
+                if let Err(failure) = self.store_record(&record) {
                     self.revoke(&record);
                     return Err(renewal_not_saved(&failure));
                 }
@@ -427,14 +458,18 @@ impl Account<'_> {
         let Ok(_lock) = self.lock("token.lock", REFRESH_WAIT) else {
             return Ok(true);
         };
-        match self.stored()? {
-            None => Ok(false),
-            Some(current) if same_pair(&current, record) => {
-                self.vault.put(&record.to_string())?;
-                Ok(true)
-            }
-            Some(_) => Ok(true),
+        let Some(raw) = self.vault.get()? else {
+            return Ok(false);
+        };
+        let Some(current) = parse_record(&raw) else {
+            return Ok(false);
+        };
+        // Display the live profile without rewriting a legacy item solely
+        // because the name changed. Token renewal persists the next pair.
+        if raw.starts_with(ENCODED_PREFIX) && same_pair(&current, record) {
+            self.store_record(record)?;
         }
+        Ok(true)
     }
 
     /// Removes the sign-in from the keyring and revokes its token at
@@ -584,7 +619,7 @@ impl Account<'_> {
         };
         record["user"] = user.clone();
         // Nothing changed in the keyring, so the keyring's error says why.
-        if let Err(failure) = self.vault.put(&record.to_string()) {
+        if let Err(failure) = self.store_record(&record) {
             self.revoke(&record);
             return Err(failure);
         }
@@ -932,7 +967,7 @@ mod tests {
             "the URL's challenge is the S256 of the exchanged verifier"
         );
         assert_eq!(seen[1].2, "Bearer A1");
-        let stored: Value = serde_json::from_str(&vault.get().unwrap().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.get().unwrap().unwrap()).unwrap();
         assert_eq!(
             (
                 stored["access_token"].as_str(),
@@ -1075,7 +1110,7 @@ mod tests {
                 Err(failure) => assert_eq!(failure.code, result, "{case}"),
             }
             assert_eq!(revoked(&seen), [revokes], "{case}");
-            let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+            let stored: Value = parse_record(&vault.held().unwrap()).unwrap();
             assert_eq!(stored["access_token"], kept, "{case}");
         }
     }
@@ -1236,7 +1271,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reply["state"], "signed_in");
-        let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.held().unwrap()).unwrap();
         assert_eq!(stored["access_token"], "A2");
         assert_eq!(revoked(&seen), ["Bearer A1"]);
     }
@@ -1407,7 +1442,7 @@ mod tests {
             (status["state"].as_str(), status["verified"].as_bool()),
             (Some("signed_in"), Some(true))
         );
-        let stored: Value = serde_json::from_str(&vault.get().unwrap().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.get().unwrap().unwrap()).unwrap();
         assert_eq!(
             (
                 stored["access_token"].as_str(),
@@ -1435,6 +1470,27 @@ mod tests {
             )
             .unwrap();
         assert_eq!(account(&base, &vault).status().unwrap()["state"], "expired");
+    }
+
+    #[test]
+    fn keyring_size_limit_preserves_a_working_credential() {
+        let vault = Memory::default();
+        let helper = account("http://127.0.0.1:1", &vault);
+        // A safe legacy JSON record can fit even if percent-encoding would not.
+        let record = json!({"access_token": "%".repeat(8000)});
+        helper.store_record(&record).unwrap();
+        let original = vault.held().unwrap();
+        assert!(
+            original.len() <= 8192,
+            "secret-tool truncates stdin after 8192 bytes"
+        );
+        assert_eq!(helper.stored().unwrap(), Some(record));
+        let oversized = json!({"access_token": "a".repeat(8192)});
+        assert_eq!(
+            helper.store_record(&oversized).unwrap_err().code,
+            "KEYRING_UNAVAILABLE"
+        );
+        assert_eq!(vault.held().unwrap(), original);
     }
 
     #[test]
@@ -1950,7 +2006,7 @@ mod tests {
             "The renewed Zendesk sign-in couldn't be saved in the keyring (%1). Sign in again.\u{1f}No space left on device"
         );
         assert_eq!(revoked(&seen), ["Bearer new-R1"]);
-        let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.held().unwrap()).unwrap();
         assert_eq!(stored["refresh_token"], "R1");
         // A check renewing the same way says so too.
         assert_eq!(helper.status().unwrap()["state"], "expired");
@@ -1977,7 +2033,7 @@ mod tests {
         let failure = account(&base, &vault).access_token().unwrap_err();
         assert_eq!(failure.code, "KEYRING_LOCKED");
         assert_eq!(revoked(&seen), ["Bearer A2"]);
-        let stored: Value = serde_json::from_str(&vault.held().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.held().unwrap()).unwrap();
         assert_eq!(stored["access_token"], "A1");
     }
     /// A reply the test holds: the route calls `pause`, which returns once
@@ -2216,7 +2272,7 @@ mod tests {
         vault.put(&expiring("A1", "R1")).unwrap();
         let helper = locked(&base, &vault, &dir);
         assert_eq!(helper.access_token().unwrap(), "A2");
-        let stored: Value = serde_json::from_str(&vault.get().unwrap().unwrap()).unwrap();
+        let stored: Value = parse_record(&vault.get().unwrap().unwrap()).unwrap();
         assert_eq!(stored["refresh_token"], "R2");
         // The lock was released: the next helper doesn't wait.
         let started = Instant::now();
@@ -2556,7 +2612,7 @@ mod tests {
             reply["user"]["email"].as_str(),
             Some(expected_email.as_str())
         );
-        // Stored JSON fits well within MAX_SECRET, so status() and access_token() succeed.
+        // Stored JSON fits within the keyring limit, so status() and access_token() succeed.
         assert_eq!(acc.access_token().unwrap(), "A1");
         let checked = acc.status().unwrap();
         assert_eq!(checked["state"], "signed_in");

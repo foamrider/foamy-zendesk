@@ -35,6 +35,42 @@ left() {
   printf '%s %s\n' "$1" "$(st search --all 2>/dev/null | grep -c '^\[')"
 }
 
+if [ "$2" = restart ]; then
+  set -e
+  umask 077
+  rings="$XDG_DATA_HOME/keyrings"
+  mkdir -p "$rings"
+  printf '%s\n' Fixture >"$rings/default"
+  printf '%s\n' '[keyring]' 'display-name=Fixture' 'ctime=1' 'mtime=0' 'lock-on-idle=false' 'lock-after=false' >"$rings/Fixture.keyring"
+  start_daemon() {
+    gnome-keyring-daemon --foreground --components=secrets >/dev/null 2>&1 &
+    daemon=$!
+    until_ok st search
+  }
+  start_daemon
+  trap 'kill "$daemon" 2>/dev/null || true' EXIT
+  printf control | secret-tool store --label=Control service fixture-control
+  legacy='{"access_token":"fixture-access"}'
+  printf '%s' "$legacy" | st store --label=Fixture
+  "$helper" auth-status --address acme --client-id foamy >/dev/null
+  [ "$(st lookup)" = "$legacy" ]
+  FOAMY_ZENDESK_BASE_URL="$FIXTURE_ZENDESK" "$helper" auth-status --address acme --client-id foamy >/dev/null
+  # A successful profile check must not upgrade the pre-existing item either.
+  [ "$(st lookup)" = "$legacy" ] || {
+    echo 'legacy item changed on profile check' >&2
+    exit 1
+  }
+  # A provider-mandated renewal has to save the rotated pair.
+  printf '%s' '{"access_token":"fixture-access","refresh_token":"fixture-refresh","expires_at":1}' | st store --label=Fixture
+  FOAMY_ZENDESK_BASE_URL="$FIXTURE_ZENDESK" "$helper" auth-status --address acme --client-id foamy >/dev/null
+  kill "$daemon"
+  wait "$daemon" || true
+  start_daemon
+  [ "$(secret-tool lookup service fixture-control)" = control ]
+  "$helper" auth-status --address acme --client-id foamy
+  exit 0
+fi
+
 keyring
 first=$!
 # `search` never prompts.
