@@ -294,7 +294,14 @@ impl Account<'_> {
     }
 
     fn store_record(&self, record: &Value) -> Result<(), Failure> {
-        let encoded = Self::encode_record(record).ok_or_else(crate::vault::too_large)?;
+        let encoded = Self::encode_record(record)
+            .or_else(|| {
+                // A newly issued pair must survive even when its offline profile cannot fit.
+                let mut tokens = record.as_object()?.clone();
+                tokens.remove("user")?;
+                Self::encode_record(&Value::Object(tokens))
+            })
+            .ok_or_else(crate::vault::too_large)?;
         self.vault.put(&encoded)
     }
 
@@ -1494,12 +1501,56 @@ mod tests {
             "secret-tool truncates stdin after 8192 bytes"
         );
         assert_eq!(helper.stored().unwrap(), Some(record));
-        let oversized = json!({"access_token": "a".repeat(8192)});
-        assert_eq!(
-            helper.store_record(&oversized).unwrap_err().code,
-            "KEYRING_UNAVAILABLE"
-        );
-        assert_eq!(vault.held().unwrap(), original);
+        for token in ["a".repeat(8192), format!("{}\\", "%".repeat(3000))] {
+            let oversized = json!({"access_token": token});
+            assert_eq!(
+                helper.store_record(&oversized).unwrap_err().code,
+                "KEYRING_UNAVAILABLE"
+            );
+            assert_eq!(vault.held().unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn oversized_offline_profile_does_not_discard_renewed_tokens() {
+        let (base, seen) = fake(Box::new(|method, path, _| match (method, path) {
+            ("POST", "/oauth/tokens") => (
+                200,
+                json!({
+                    "access_token": "A".repeat(4000), "refresh_token": "R".repeat(4000),
+                    "expires_in": 3600
+                }),
+            ),
+            _ => (204, Value::Null),
+        }));
+        let vault = Memory::default();
+        let helper = account(&base, &vault);
+        helper
+            .store_record(&json!({
+                "access_token": "old", "refresh_token": "old-refresh", "expires_at": 1,
+                "user": {"name": "Alex \"M\"", "email": "alex@acme.com"}
+            }))
+            .unwrap();
+        assert_eq!(helper.access_token().unwrap(), "A".repeat(4000));
+        let stored = helper.stored().unwrap().unwrap();
+        assert_eq!(stored["refresh_token"], "R".repeat(4000));
+        assert!(stored["expires_at"].as_u64().unwrap() > now());
+        assert!(stored.get("user").is_none());
+        assert!(revoked(&seen).is_empty());
+    }
+
+    #[test]
+    fn damaged_versioned_credentials_are_unusable() {
+        let canonical = format!("v1:{}", oauth::encode(r#"{"access_token":"sample/value"}"#));
+        assert!(parse_record(&canonical).is_some());
+        for damage in ["%2f", "%2", "+", "%FF"] {
+            assert!(
+                parse_record(&canonical.replace("%2F", damage)).is_none(),
+                "{damage}"
+            );
+        }
+        let oversized = canonical.replace("sample", &"x".repeat(8192));
+        assert!(parse_record(&oversized).is_none());
     }
 
     #[test]

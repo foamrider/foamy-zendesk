@@ -197,7 +197,9 @@ log; the panel only learns the outcome. New sign-ins and renewed token pairs use
 a percent-encoded record so quotes and backslashes survive a passwordless
 GNOME Keyring restart. Larger records can use plain JSON when it contains no
 backslashes. The helper checks the 8,192-byte storage limit before writing.
-It reads plain JSON credentials in place, including those from earlier releases.
+If only the cached profile exceeds that limit, sign-in and renewal store the
+token pair. The profile is then available when Zendesk is reachable.
+The helper reads plain JSON credentials in place, including those from earlier releases.
 A profile change alone leaves these entries untouched. If an earlier version
 already lost the sign-in, sign in again. Access tokens are refreshed when they
 expire, and the new pair is stored before it is used (Zendesk invalidates the
