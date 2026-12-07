@@ -279,17 +279,22 @@ impl Account<'_> {
     }
 
     /// Keep JSON escapes away from the passwordless keyring's text parser.
-    fn store_record(&self, record: &Value) -> Result<(), Failure> {
+    fn encode_record(record: &Value) -> Option<String> {
         let json = record.to_string();
         if json.len() > crate::vault::MAX_STORED {
-            return Err(crate::vault::too_large());
+            return None;
         }
         let encoded = format!("{}{}", ENCODED_PREFIX, oauth::encode(&json));
         // Preserve the full usable capacity for records that need no escaping.
         // Plain JSON containing backslashes would be corrupted on restart.
         if encoded.len() > crate::vault::MAX_STORED && !json.contains('\\') {
-            return self.vault.put(&json);
+            return Some(json);
         }
+        (encoded.len() <= crate::vault::MAX_STORED).then_some(encoded)
+    }
+
+    fn store_record(&self, record: &Value) -> Result<(), Failure> {
+        let encoded = Self::encode_record(record).ok_or_else(crate::vault::too_large)?;
         self.vault.put(&encoded)
     }
 
@@ -466,8 +471,12 @@ impl Account<'_> {
         };
         // Display the live profile without rewriting a legacy item solely
         // because the name changed. Token renewal persists the next pair.
-        if raw.starts_with(ENCODED_PREFIX) && same_pair(&current, record) {
-            self.store_record(record)?;
+        // An oversized profile can still be shown online with the existing pair.
+        if raw.starts_with(ENCODED_PREFIX)
+            && same_pair(&current, record)
+            && let Some(encoded) = Self::encode_record(record)
+        {
+            self.vault.put(&encoded)?;
         }
         Ok(true)
     }
@@ -1494,6 +1503,28 @@ mod tests {
     }
 
     #[test]
+    fn a_profile_that_outgrows_the_keyring_keeps_the_verified_sign_in() {
+        let user = json!({"id": 7, "name": "Alex \"M\"", "email": "alex@acme.com"});
+        let (base, _) = fake(Box::new(move |_, _, _| (200, json!({"user": user}))));
+        let vault = Memory::default();
+        let helper = account(&base, &vault);
+        helper
+            .store_record(&json!({
+                "access_token": "A".repeat(4000), "refresh_token": "R".repeat(4000),
+                "expires_at": now() + 3600,
+                "user": {"name": "Alex", "email": "alex@acme.com"}
+            }))
+            .unwrap();
+        let prior = vault.held().unwrap();
+        assert!(prior.starts_with(ENCODED_PREFIX));
+        let status = helper.status().unwrap();
+        assert_eq!(status["state"], "signed_in");
+        assert_eq!(status["verified"], true);
+        assert_eq!(status["user"]["name"], "Alex \"M\"");
+        assert_eq!(vault.held().unwrap(), prior);
+    }
+
+    #[test]
     fn offline_status_keeps_the_stored_user() {
         let vault = Memory::default();
         vault
@@ -2487,10 +2518,12 @@ mod tests {
         for (what, locks) in &cases {
             // A fresh token with no saved name: verified, but the name isn't saved.
             let vault = Memory::default();
-            let fresh =
-                json!({"access_token": "A1", "refresh_token": "R1", "expires_at": now() + 3600})
-                    .to_string();
-            vault.put(&fresh).unwrap();
+            let helper = account(&base, &vault);
+            helper
+                .store_record(&json!({"access_token": "A1", "refresh_token": "R1",
+                "expires_at": now() + 3600}))
+                .unwrap();
+            let fresh = vault.held().unwrap();
             let status = without_locks(&base, &vault, locks).status().unwrap();
             assert_eq!(
                 (
@@ -2506,6 +2539,9 @@ mod tests {
                 Some(fresh.as_str()),
                 "{what}"
             );
+            let verified = helper.status().unwrap();
+            assert_eq!(verified["verified"], true);
+            assert_eq!(helper.stored().unwrap().unwrap()["user"]["name"], "Alex");
             // An expiring one: not renewed, shown with the reason.
             let pair = expiring("A1", "R1");
             vault.put(&pair).unwrap();
