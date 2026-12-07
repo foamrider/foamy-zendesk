@@ -23,9 +23,14 @@ use foamy_helper::child::Bounded;
 const SERVICE: &str = "foamy-zendesk";
 /// secret-tool may wait for a keyring unlock prompt.
 const TIMEOUT: Duration = Duration::from_secs(60);
-pub const MAX_SECRET: usize = 64 * 1024;
-/// Leaves room under [`MAX_SECRET`] for `secret-tool search`'s item headers.
-const MAX_STORED: usize = MAX_SECRET - 4096;
+/// libsecret's secret-tool reads at most 8192 bytes from non-interactive
+/// stdin and can successfully store the truncated prefix.
+pub const MAX_STORED: usize = 8192;
+const MAX_OUTPUT: usize = 64 * 1024;
+
+pub fn too_large() -> Failure {
+    unavailable("the credential exceeds secret-tool's 8192-byte storage limit")
+}
 
 pub fn unavailable(detail: &str) -> Failure {
     let detail = detail.lines().next().unwrap_or("").trim();
@@ -107,7 +112,7 @@ impl SecretTool {
                 "WAYLAND_DISPLAY",
             ])
             .timeout(TIMEOUT)
-            .max_output(MAX_SECRET)
+            .max_output(MAX_OUTPUT)
     }
 
     fn run(command: Bounded) -> Result<foamy_helper::child::Output, Failure> {
@@ -172,7 +177,7 @@ impl Vault for SecretTool {
 
     fn put(&self, secret: &str) -> Result<(), Failure> {
         if secret.len() > MAX_STORED {
-            return Err(unavailable("secret-tool's answer was too long"));
+            return Err(too_large());
         }
         let output = SecretTool::run(self.command("store").stdin(secret.as_bytes().to_vec()))?;
         if output.success() {
@@ -230,7 +235,7 @@ impl Vault for Memory {
     }
     fn put(&self, secret: &str) -> Result<(), Failure> {
         if secret.len() > MAX_STORED {
-            return Err(unavailable("secret-tool's answer was too long"));
+            return Err(too_large());
         }
         if self.is_locked() {
             return Err(unavailable("Cannot create an item in a locked collection"));
