@@ -156,7 +156,7 @@ fn sign_out_with_a_locked_keyring_keeps_the_sign_in_and_says_so() {
 /// A Zendesk on loopback with one ticket (5, by Maria, assigned to Alex)
 /// and its one comment, recording each request's path. One connection at a
 /// time; every reply closes its connection.
-fn zendesk() -> (String, Arc<Mutex<Vec<String>>>) {
+fn zendesk(user_name: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let paths = Arc::new(Mutex::new(Vec::new()));
@@ -171,8 +171,10 @@ fn zendesk() -> (String, Arc<Mutex<Vec<String>>>) {
             }
             let head = String::from_utf8_lossy(&head).into_owned();
             let path = head.split(' ').nth(1).unwrap_or("").to_string();
-            let body = if path == "/api/v2/users/me.json" {
-                json!({"user": {"id": 7, "name": "Alex"}})
+            let body = if path == "/oauth/tokens" {
+                json!({"access_token": "renewed", "refresh_token": "next", "expires_in": 3600})
+            } else if path == "/api/v2/users/me.json" {
+                json!({"user": {"id": 7, "name": user_name}})
             } else if path.contains("groups.json") {
                 json!({"groups": []})
             } else if path.starts_with("/api/v2/search.json") {
@@ -206,7 +208,7 @@ fn fetch_takes_known_on_stdin_and_names_a_private_read_file() {
     let bin = fake_secret_tool(&dir);
     // No `expires_at`: nothing is renewed.
     fs::write(bin.join("item"), r#"{"access_token":"A1"}"#).unwrap();
-    let (base, paths) = zendesk();
+    let (base, paths) = zendesk("Alex");
     let fetch = |state: &Path, stdin: &str| -> Value {
         let mut helper = Command::new(HELPER);
         helper.args(["fetch", "--address", "acme", "--client-id", "foamy"]);
@@ -300,15 +302,14 @@ fn installed(program: &str) -> bool {
         .any(|dir| Path::new(dir).join(program).is_file())
 }
 
-#[test]
-fn a_real_locked_gnome_keyring_is_not_a_sign_out() {
+fn real_keyring(mode: &str, online: Option<&str>) -> Option<String> {
     let missing: Vec<_> = ["dbus-run-session", "gnome-keyring-daemon", "secret-tool"]
         .into_iter()
         .filter(|program| !installed(program))
         .collect();
     if !missing.is_empty() {
         eprintln!("skipped: no {}", missing.join(", "));
-        return;
+        return None;
     }
     let dir = Dir::new("real");
     // The session's runtime directory, where the bus and the keyring listen.
@@ -336,15 +337,44 @@ fn a_real_locked_gnome_keyring_is_not_a_sign_out() {
         .arg(format!("--config-file={}", config.display()))
         .args(["--", "/bin/sh"])
         .arg(&script)
-        .arg(HELPER);
+        .arg(HELPER)
+        .arg(mode);
     environment(&mut session, &dir.0, "/usr/bin:/bin");
     session.env("XDG_RUNTIME_DIR", &run.0);
     // The keyrings live here.
     session
         .env("XDG_DATA_HOME", dir.0.join("home/data"))
         .env("XDG_CONFIG_HOME", dir.0.join("home/config"));
+    if let Some(base) = online {
+        session.env("FIXTURE_ZENDESK", base);
+    }
     let output = session.output().unwrap();
-    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "keyring fixture failed: {}",
+        output.status
+    );
+    Some(String::from_utf8(output.stdout).unwrap())
+}
+
+#[test]
+fn a_quoted_profile_survives_a_passwordless_keyring_restart() {
+    let name = r#"Alex "M" Back\slash"#;
+    let (base, _) = zendesk(name);
+    let Some(text) = real_keyring("restart", Some(&base)) else {
+        return;
+    };
+    let after = last_reply(text.as_bytes());
+    assert_eq!(after["state"], "signed_in", "lost credential after restart");
+    assert_eq!(after["verified"], false);
+    assert_eq!(after["user"]["name"], name);
+}
+
+#[test]
+fn a_real_locked_gnome_keyring_is_not_a_sign_out() {
+    let Some(text) = real_keyring("locked", None) else {
+        return;
+    };
     let step = |name: &str| -> Value {
         let line = text
             .lines()
