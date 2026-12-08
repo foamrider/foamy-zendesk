@@ -91,6 +91,7 @@
   "Solved": "Løst",
   "That value isn't allowed.": "Den verdien er ikke tillatt.",
   "The Zendesk helper failed.": "Zendesk-hjelpeprogrammet feilet.",
+  "The stored Zendesk sign-in is damaged. Sign in again to replace it.": "Den lagrede Zendesk-påloggingen er skadet. Logg på igjen for å erstatte den.",
   "The Zendesk sign-in has expired. Sign in again.": "Zendesk-påloggingen er utløpt. Logg på igjen.",
   "This plugin's helper isn't available for this CPU.": "Hjelpeprogrammet til denne utvidelsen er ikke tilgjengelig for denne prosessoren.",
   "To": "Til",

@@ -269,12 +269,15 @@ test('markers of tickets that left are kept a while, then pruned', () => {
   assert.equal(state.read['4824'], undefined);
 });
 
-test('the read-state file round-trips and ignores junk', () => {
+test('current and unversioned read markers round-trip; damaged files cannot be saved', () => {
   const state = seeded();
   Model.markRead(state, '4821', 5);
   assert.deepEqual(Model.parseReadState(Model.serializeReadState(state)), { 4821: { revision: 48213, at: 5 } });
-  assert.deepEqual(Model.parseReadState('{nope'), {});
-  assert.deepEqual(Model.parseReadState(JSON.stringify({ read: { x: { revision: 1, at: 1 }, 7: { revision: 'a', at: 1 } } })), {});
+  const read = { 7: { revision: 3, at: 1 } };
+  assert.deepEqual(Model.parseReadState(JSON.stringify({ read })), read);
+  for (const damaged of ['', '{nope', 'null', '{}', '{"read":[]}', '{"version":2,"read":{}}',
+    JSON.stringify({ read: { ...read, 8: { revision: "a", at: 1 } } })])
+    assert.equal(Model.parseReadState(damaged), null, damaged);
 });
 
 test('a read-state file over the limit keeps the most recently marked tickets', () => {
@@ -307,8 +310,15 @@ test('a hostile or broken reply is refused whole, bounded and defaulted', () => 
   const c = (id, created) => ({ id, author: 'Ola', mine: false, public: true, created, body: 'Hi' });
   const long = Model.ticketFrom({ id: '1', comments: Array.from({ length: 25 }, (_, i) => c(100 - i, 1)) });
   assert.equal(long.history.length, 20);
-  // Comments with an id or time that is not a safe integer are dropped.
-  assert.deepEqual(Model.ticketFrom({ id: '2', comments: [c(1.5, 1), c(7, 'x'), c(2 ** 53, 1), c(9, 1)] }).history.map(h => h.revision), [9]);
+  // A damaged comment in an otherwise valid helper reply preserves the whole snapshot.
+  const before = JSON.stringify(state);
+  for (const comments of [null, {}, [c(9, 1), c(7, 'x')], [c(0, 1)], [c(-1, 1)], [c(1.5, 1)], [c(2 ** 53, 1)]]) {
+    assert.throws(() => Model.applySnapshot(state, [{ id: '4821', comments }]));
+    assert.equal(JSON.stringify(state), before);
+  }
+  const extent = seeded([{ id: '4821', comments: [c(Number.MAX_SAFE_INTEGER, 2), c(1, 1)] }]);
+  assert.equal(vpnOf(extent, '4821').updates, 2);
+  assert.deepEqual(extent.tickets['4821'].history.map(item => item.revision), [Number.MAX_SAFE_INTEGER, 1]);
   // Missing fields get defaults; a missing subject stays empty (the views name it).
   const bare = Model.ticketFrom({ id: '1', comments: [{ id: 1, created: 1 }] });
   assert.deepEqual([bare.subject, bare.status, bare.priority, bare.sender], ['', 'Open', 'Normal', '?']);

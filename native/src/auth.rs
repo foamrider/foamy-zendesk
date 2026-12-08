@@ -210,24 +210,42 @@ fn tokens_from(reply: &Value, user: Option<&Value>) -> Result<Value, Failure> {
     Ok(record)
 }
 
-fn parse_record(raw: &str) -> Option<Value> {
+fn decode_record(raw: &str) -> Result<Value, Failure> {
     let decoded;
     let json = if let Some(encoded) = raw.strip_prefix(ENCODED_PREFIX) {
         if raw.len() > crate::vault::MAX_STORED {
-            return None;
+            return Err(crate::vault::damaged());
         }
         decoded = oauth::decode(encoded);
         // Only accept our canonical encoding. A damaged escape must never
         // silently change the token used to authenticate a request.
         if oauth::encode(&decoded) != encoded {
-            return None;
+            return Err(crate::vault::damaged());
         }
         &decoded
     } else {
         raw
     };
-    let record: Value = serde_json::from_str(json.trim()).ok()?;
-    text(&record, "access_token").map(|_| record)
+    serde_json::from_str(json.trim()).map_err(|_| crate::vault::damaged())
+}
+
+fn usable_access(record: &Value) -> Option<&str> {
+    record["access_token"].as_str().filter(|token| {
+        !token.is_empty() && token.len() <= MAX_TOKEN && token.bytes().all(|b| b.is_ascii_graphic())
+    })
+}
+
+fn parse_record(raw: &str) -> Result<Value, Failure> {
+    let record = decode_record(raw)?;
+    if usable_access(&record).is_none()
+        || record
+            .get("refresh_token")
+            .is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+        || record.get("expires_at").is_some_and(|v| !v.is_u64())
+    {
+        return Err(crate::vault::damaged());
+    }
+    Ok(record)
 }
 
 /// The most of Zendesk's `error` a refusal shows (one line): OAuth error
@@ -275,7 +293,20 @@ impl Account<'_> {
     }
 
     fn stored(&self) -> Result<Option<Value>, Failure> {
-        Ok(self.vault.get()?.as_deref().and_then(parse_record))
+        self.vault.get()?.as_deref().map(parse_record).transpose()
+    }
+
+    // Explicit account removal or replacement can revoke a valid bearer even
+    // when another field makes this record unusable for sign-in or rotation.
+    fn stored_access_for_revocation(&self) -> Result<Option<String>, Failure> {
+        let raw = match self.vault.get() {
+            Err(failure) if failure.code == "CREDENTIAL_DAMAGED" => return Ok(None),
+            result => result?,
+        };
+        Ok(raw.as_deref().and_then(|raw| {
+            let record = decode_record(raw).ok()?;
+            usable_access(&record).map(str::to_owned)
+        }))
     }
 
     /// Keep JSON escapes away from the passwordless keyring's text parser.
@@ -307,11 +338,16 @@ impl Account<'_> {
 
     /// Asks Zendesk to revoke the record's access token (best effort).
     fn revoke(&self, record: &Value) {
-        let access = text(record, "access_token").unwrap_or_default();
+        if let Some(access) = usable_access(record) {
+            self.revoke_access(access);
+        }
+    }
+
+    fn revoke_access(&self, access: &str) {
         let _ = self.client.request(
             "DELETE",
             "/api/v2/oauth/tokens/current.json",
-            Some(&access),
+            Some(access),
             None,
         );
     }
@@ -420,7 +456,14 @@ impl Account<'_> {
                     return Ok(json!({"ok": true, "state": "expired"}));
                 }
                 Err(failure) if failure.code == "SIGNED_OUT" => return Ok(signed_out()),
-                Err(failure) if failure.code == "KEYRING_UNAVAILABLE" => return Err(failure),
+                Err(failure)
+                    if matches!(
+                        failure.code.as_str(),
+                        "KEYRING_UNAVAILABLE" | "CREDENTIAL_DAMAGED"
+                    ) =>
+                {
+                    return Err(failure);
+                }
                 Err(failure) => return Ok(offline(&record, failure)),
             }
         }
@@ -449,7 +492,12 @@ impl Account<'_> {
                             return Ok(json!({"ok": true, "state": "expired"}));
                         }
                         Err(failure) if failure.code == "SIGNED_OUT" => return Ok(signed_out()),
-                        Err(failure) if failure.code == "KEYRING_UNAVAILABLE" => {
+                        Err(failure)
+                            if matches!(
+                                failure.code.as_str(),
+                                "KEYRING_UNAVAILABLE" | "CREDENTIAL_DAMAGED"
+                            ) =>
+                        {
                             return Err(failure);
                         }
                         Err(failure) => return Ok(offline(&record, failure)),
@@ -473,9 +521,7 @@ impl Account<'_> {
         let Some(raw) = self.vault.get()? else {
             return Ok(false);
         };
-        let Some(current) = parse_record(&raw) else {
-            return Ok(false);
-        };
+        let current = parse_record(&raw)?;
         // Display the live profile without rewriting a legacy item solely
         // because the name changed. Token renewal persists the next pair.
         // An oversized profile can still be shown online with the existing pair.
@@ -513,11 +559,11 @@ impl Account<'_> {
         // Both locks share the original sign-out wait budget.
         let lock = self.lock("token.lock", wait.saturating_sub(started.elapsed()));
         // Read under the lock: what a refresh just stored is what goes.
-        let record = self.stored().map_err(still_stored)?;
+        let access = self.stored_access_for_revocation().map_err(still_stored)?;
         let cleared = self.vault.delete().map_err(still_stored);
         let held = lock.map(drop);
-        if let Some(record) = &record {
-            self.revoke(record);
+        if let Some(access) = access {
+            self.revoke_access(&access);
         }
         cleared?;
         match login.and(held) {
@@ -604,7 +650,7 @@ impl Account<'_> {
         // The pair this sign-in replaces. Read before the exchange, so a slow
         // keyring adds no time between getting the new pair and storing it.
         // Best effort: a keyring that can't be read now leaves it unrevoked.
-        let replaced = self.stored().ok().flatten();
+        let replaced = self.stored_access_for_revocation().ok().flatten();
         // Codes live for 120 seconds: exchange at once.
         let reply = self.client.request(
             "POST",
@@ -640,8 +686,11 @@ impl Account<'_> {
             return Err(failure);
         }
         // Nobody holds the replaced pair any more.
-        if let Some(old) = replaced.filter(|old| !same_pair(old, &record)) {
-            self.revoke(&old);
+        if let Some(old) = replaced
+            .as_deref()
+            .filter(|old| Some(*old) != usable_access(&record))
+        {
+            self.revoke_access(old);
         }
         Ok(json!({"ok": true, "state": "signed_in", "user": user, "verified": true}))
     }

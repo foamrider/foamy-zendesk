@@ -560,6 +560,7 @@ QtObject {
       if (outcome.statePath !== null && outcome.statePath !== readPath) {
         // The read markers come first, or every ticket would flash unread.
         waitingSnapshot = outcome.tickets
+        readReady = false
         readPath = outcome.statePath
         return
       }
@@ -574,7 +575,7 @@ QtObject {
     failures++
     error = reply && reply.error ? ZendeskAccount.helperText(reply.error) : code === 124 ? FoamyI18n.t("Zendesk didn't answer in time.") : FoamyI18n.t("Can't reach Zendesk. Check your connection.")
     // The sign-in itself went bad: let the account say so.
-    if (reply && (reply.code === "EXPIRED" || reply.code === "SIGNED_OUT"))
+    if (reply && (reply.code === "EXPIRED" || reply.code === "SIGNED_OUT" || reply.code === "CREDENTIAL_DAMAGED"))
       ZendeskAccount.check()
     // Count the backed-off wait from this failure.
     if (pollTimer.running) {
@@ -629,10 +630,23 @@ QtObject {
   // next fetch (same path) doesn't load it again and wipe them.
   property bool readUnusable: false
   property var waitingSnapshot: null
-  // FileView drains a writer before changing paths and skips unchanged text without a signal.
-  property int readWriteGeneration: -1
-  function readLoaded(text) {
-    state.read = Model.parseReadState(text)
+  // Keep the file open until its checked write settles, even across an account switch.
+  property int readFileGeneration: -1
+  property string expectedMarkers: ""
+  property var queuedReadWrite: null
+  property var activeReadWrite: null
+  property bool checkingMarkers: false
+  onReadPathChanged: advanceReadFile()
+
+  function markerBytes(bytes) {
+    return String(Qt.btoa(bytes)).replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_")
+  }
+  function readLoaded(markers, bytes) {
+    if (readFileGeneration !== generation || readFile.path !== readPath)
+      return
+    readUnusable = markers === null || (bytes !== null && bytes.byteLength > 1048576)
+    expectedMarkers = bytes && !readUnusable ? markerBytes(bytes) : ""
+    state.read = markers || ({})
     readReady = true
     if (waitingSnapshot) {
       let list = waitingSnapshot
@@ -642,12 +656,86 @@ QtObject {
       sync()
   }
   function writeReadState(forGeneration) {
-    readWriteGeneration = forGeneration
-    readFile.setText(Model.serializeReadState(state))
+    if (readUnusable || !readReady || readFileGeneration !== forGeneration)
+      return
+    let text = Model.serializeReadState(state)
+    if (text.length > 1048576) {
+      readSaveFailed = true
+      return
+    }
+    queuedReadWrite = {
+      text: text,
+      generation: forGeneration
+    }
+    advanceReadFile()
+  }
+  function advanceReadFile() {
+    if (activeReadWrite)
+      return
+    let job = queuedReadWrite
+    queuedReadWrite = null
+    // An unchanged snapshot needs no write or check. Only a confirmed save
+    // advances the expected bytes; failed attempts cannot claim ownership.
+    if (job && markerBytes(job.text) !== expectedMarkers) {
+      activeReadWrite = job
+      checkingMarkers = true
+      markerCheck.command = ["timeout", "--kill-after=1s", "5s"].concat(FoamyNative.command(pluginDir, "foamy-zendesk-helper", ["check-markers", readFile.path]))
+      markerCheck.stdinEnabled = true
+      markerCheck.running = true
+      return
+    }
+    if (readFile.path !== readPath || readFileGeneration !== generation) {
+      readFile.path = ""
+      readFileGeneration = generation
+      readFile.path = readPath
+    }
+  }
+  function markersChecked(ok) {
+    if (!checkingMarkers)
+      return
+    checkingMarkers = false
+    let job = activeReadWrite
+    if (!ok) {
+      queuedReadWrite = null
+      if (job.generation === generation)
+        readUnusable = true
+      finishReadSave(false)
+      return
+    }
+    // Use a fresh writer. FileView skips unchanged cached text without a
+    // receipt, including after a previous write failed.
+    markerWriter.path = ""
+    markerWriter.path = readFile.path
+    markerWriter.setText(job.text)
   }
   function finishReadSave(ok) {
-    if (readWriteGeneration === generation)
+    let job = activeReadWrite
+    if (!job || checkingMarkers)
+      return
+    if (ok)
+      expectedMarkers = markerBytes(job.text)
+    if (job.generation === generation)
       readSaveFailed = !ok
+    activeReadWrite = null
+    Qt.callLater(advanceReadFile)
+  }
+  property Process markerCheck: Process {
+    onStarted: {
+      write(store.expectedMarkers)
+      stdinEnabled = false
+    }
+    onExited: function (code) {
+      store.markersChecked(code === 0)
+    }
+    onRunningChanged: if (!running && store.checkingMarkers)
+      store.markersChecked(false)
+  }
+  property FileView markerWriter: FileView {
+    preload: false
+    atomicWrites: true
+    printErrors: false
+    onSaved: store.finishReadSave(true)
+    onSaveFailed: store.finishReadSave(false)
   }
   function saveRead() {
     if (!fixtures && readReady && readPath !== "" && !readUnusable)
@@ -658,18 +746,12 @@ QtObject {
     onTriggered: store.writeReadState(store.generation)
   }
   property FileView readFile: FileView {
-    path: store.readPath
-    atomicWrites: true
     printErrors: false
-    onLoaded: store.readLoaded(text())
-    onSaved: store.finishReadSave(true)
-    onSaveFailed: store.finishReadSave(false)
+    onLoaded: store.readLoaded(Model.parseReadState(text()), data())
     onLoadFailed: function (failure) {
       // No file yet: nothing read. Anything else: start empty, and don't
       // overwrite a file we couldn't read.
-      if (failure !== FileViewError.FileNotFound)
-        store.readUnusable = true
-      store.readLoaded("")
+      store.readLoaded(failure === FileViewError.FileNotFound ? {} : null, null)
     }
   }
 

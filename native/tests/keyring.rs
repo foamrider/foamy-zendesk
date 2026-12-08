@@ -103,19 +103,76 @@ fn fake_secret_tool(dir: &Dir) -> PathBuf {
 }
 
 #[test]
+fn marker_check_compares_current_bytes_and_distinguishes_absence() {
+    let dir = Dir::new("marker-check");
+    let file = dir.0.join("read-fixture.json");
+    let matches = |expected: &[u8]| {
+        let mut child = Command::new(HELPER)
+            .arg("check-markers")
+            .arg(&file)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(expected).unwrap();
+        child.wait().unwrap().success()
+    };
+    assert!(matches(b""));
+    fs::write(&file, b"abc").unwrap();
+    assert!(!matches(b""), "another process created the marker file");
+    assert!(matches(b"YWJj"));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(!matches(b"YWJj"), "an unreadable marker file is preserved");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&file, b"abd").unwrap();
+    assert!(!matches(b"YWJj"), "same-length edit");
+    fs::write(&file, b"abcd").unwrap();
+    assert!(!matches(b"YWJj"), "extra bytes after a matching prefix");
+    fs::remove_file(&file).unwrap();
+    assert!(!matches(b"YWJj"), "another process removed the marker file");
+    fs::write(&file, b"").unwrap();
+    assert!(!matches(b""), "an existing empty file is not absent");
+}
+
+fn run_account(dir: &Dir, bin: &Path, command: &str) -> Value {
+    let mut helper = Command::new(HELPER);
+    helper.args([command, "--address", "acme", "--client-id", "foamy"]);
+    environment(
+        &mut helper,
+        &dir.0,
+        &format!("{}:/usr/bin:/bin", bin.display()),
+    );
+    last_reply(&helper.output().unwrap().stdout)
+}
+
+#[test]
+fn damaged_items_survive_status_and_fetch_until_explicit_logout() {
+    let dir = Dir::new("damaged");
+    let bin = fake_secret_tool(&dir);
+    let run = |command: &str| run_account(&dir, &bin, command);
+    // Even an empty or non-UTF-8 item is distinct from a lookup miss.
+    for damaged in [
+        b"".as_slice(),
+        br#"{"access_token":false}"#,
+        b"{\"access_token\":\"a\xff\"}",
+    ] {
+        fs::write(bin.join("item"), damaged).unwrap();
+        for command in ["auth-status", "fetch"] {
+            let reply = run(command);
+            assert_eq!(reply["code"], "CREDENTIAL_DAMAGED", "{command}: {reply}");
+            assert_eq!(fs::read(bin.join("item")).unwrap(), damaged);
+        }
+        assert_eq!(run("auth-logout")["state"], "signed_out");
+        assert_eq!(run("auth-status")["state"], "signed_out");
+    }
+}
+
+#[test]
 fn sign_out_with_a_locked_keyring_keeps_the_sign_in_and_says_so() {
     let dir = Dir::new("fake");
     let bin = fake_secret_tool(&dir);
-    let run = |command: &str| {
-        let mut helper = Command::new(HELPER);
-        helper.args([command, "--address", "acme", "--client-id", "foamy"]);
-        environment(
-            &mut helper,
-            &dir.0,
-            &format!("{}:/usr/bin:/bin", bin.display()),
-        );
-        last_reply(&helper.output().unwrap().stdout)
-    };
+    let run = |command: &str| run_account(&dir, &bin, command);
     fs::write(bin.join("item"), r#"{"access_token":"A1"}"#).unwrap();
     fs::write(bin.join("locked"), "").unwrap();
 

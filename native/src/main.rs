@@ -31,7 +31,7 @@
 //!   (`verified` false plus `error` when Zendesk can't be reached right now),
 //! - `{"ok":true,"state":"signed_out"}`, `{"ok":true,"state":"expired"}`,
 //! - `{"ok":false,"code":…,"error":…}` with code `INVALID_ARGUMENT`,
-//!   `KEYRING_UNAVAILABLE`, `KEYRING_LOCKED`, `PORT_IN_USE`, `BUSY`,
+//!   `KEYRING_UNAVAILABLE`, `KEYRING_LOCKED`, `CREDENTIAL_DAMAGED`, `PORT_IN_USE`, `BUSY`,
 //!   `LOCK_UNAVAILABLE`, `TIMEOUT`, `ACCESS_DENIED`, `CANCELLED`, `EXPIRED`, `SIGNED_OUT`,
 //!   `NETWORK`, `HTTP`, `TLS_UNSUPPORTED` or `INTERNAL`.
 //!
@@ -191,9 +191,33 @@ fn watch_control(
     })
 }
 
+/// Compare the exact bytes FileView loaded (base64url on stdin), or require
+/// absence for an empty input. No keyring access and no file writes.
+fn check_markers(path: &str) -> Result<Value, Failure> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let refuse = || Failure::coded("READ_STATE", "Can't save read markers");
+    foamy_helper::process::set_run_budget(Duration::from_secs(4));
+    let expected =
+        foamy_helper::io::read_stdin_limited(MAX_BYTES.div_ceil(3) * 4).map_err(|_| refuse())?;
+    let limit = MAX_BYTES.min(expected.len() as u64 * 3 / 4);
+    let matches = match foamy_helper::fs::read_file_limited(path.as_ref(), limit) {
+        Ok(bytes) => !expected.is_empty() && oauth::base64url(&bytes).as_bytes() == expected,
+        Err(err) => expected.is_empty() && err.kind() == ErrorKind::NotFound,
+    };
+    if !matches {
+        return Err(refuse());
+    }
+    Ok(value!({"ok": true}))
+}
+
 fn run(args: Vec<String>) -> Result<Value, Failure> {
     let command = args.first().ok_or_else(usage)?.as_str();
     let rest = &args[1..];
+    if let [path] = rest
+        && command == "check-markers"
+    {
+        return check_markers(path);
+    }
     let host = oauth::normalize_address(option(rest, "--address").ok_or_else(usage)?)?;
     let client_id = oauth::validate_client_id(option(rest, "--client-id").ok_or_else(usage)?)?;
     let keyring = vault::SecretTool::new(&host, &client_id);

@@ -283,6 +283,14 @@ fn a_login_over_a_stored_pair_revokes_the_pair_it_replaces() {
     for (case, me_status, read_only, result, revokes, kept) in [
         ("stored", 200u16, false, "signed_in", "Bearer A1", "A2"),
         (
+            "damaged metadata",
+            200,
+            false,
+            "signed_in",
+            "Bearer A1",
+            "A2",
+        ),
+        (
             "keyring refuses",
             200,
             true,
@@ -310,9 +318,11 @@ fn a_login_over_a_stored_pair_revokes_the_pair_it_replaces() {
             _ => (204, Value::Null),
         }));
         let vault = Memory::default();
-        vault
-            .put(&json!({"access_token": "A1", "refresh_token": "R1"}).to_string())
-            .unwrap();
+        let mut old = json!({"access_token": "A1", "refresh_token": "R1"});
+        if case == "damaged metadata" {
+            old["refresh_token"] = json!(42);
+        }
+        vault.put(&old.to_string()).unwrap();
         vault.read_only.store(read_only, Ordering::SeqCst);
         let port = free_port();
         let answer = account(&base, &vault).login(
@@ -746,15 +756,15 @@ fn oversized_offline_profile_does_not_discard_renewed_tokens() {
 #[test]
 fn damaged_versioned_credentials_are_unusable() {
     let canonical = format!("v1:{}", oauth::encode(r#"{"access_token":"sample/value"}"#));
-    assert!(parse_record(&canonical).is_some());
+    assert!(parse_record(&canonical).is_ok());
     for damage in ["%2f", "%2", "+", "%FF"] {
         assert!(
-            parse_record(&canonical.replace("%2F", damage)).is_none(),
+            parse_record(&canonical.replace("%2F", damage)).is_err(),
             "{damage}"
         );
     }
     let oversized = canonical.replace("sample", &"x".repeat(8192));
-    assert!(parse_record(&oversized).is_none());
+    assert!(parse_record(&oversized).is_err());
 }
 
 #[test]
@@ -901,8 +911,8 @@ fn fetch_lists_mine_and_unassigned_in_my_groups() {
             (
                 200,
                 json!({"comments": [
-                {"id": 502, "author_id": 7, "public": false, "plain_body": "Checking", "created_at": "2026-11-06T09:28:00Z"},
-                {"id": 501, "author_id": 9, "public": true, "plain_body": "Screen is black", "created_at": "2026-11-06T09:20:00Z"}]}),
+                {"id": 9_007_199_254_740_991_u64, "author_id": 7, "public": false, "plain_body": "Checking", "created_at": "2026-11-06T09:28:00Z"},
+                {"id": 1, "author_id": 9, "public": true, "plain_body": "Screen is black", "created_at": "2026-11-06T09:20:00Z"}]}),
             )
         } else if path.starts_with("/api/v2/users/show_many.json?ids=7,9") {
             (
@@ -954,8 +964,9 @@ fn fetch_lists_mine_and_unassigned_in_my_groups() {
     let comments = display["comments"].as_array().unwrap();
     assert_eq!(
         comments[0],
-        json!({"id": 502, "author": "Alex", "mine": true, "public": false, "created": 1_793_957_280_000_i64, "body": "Checking"})
+        json!({"id": 9_007_199_254_740_991_u64, "author": "Alex", "mine": true, "public": false, "created": 1_793_957_280_000_i64, "body": "Checking"})
     );
+    assert_eq!(comments[1]["id"], 1);
     assert_eq!(comments[1]["author"], "Maria");
     assert_eq!(
         reply["truncated"],
@@ -1083,7 +1094,7 @@ fn one_run_sends_about_8_mb_of_comments_and_defers_the_rest() {
                 .collect();
             (200, json!({"results": page, "count": 10}))
         } else if path.contains("/comments.json") {
-            let list: Vec<Value> = (0..20)
+            let list: Vec<Value> = (1..=20)
                 .map(|n| json!({"id": n, "author_id": 7, "public": true, "plain_body": "😀".repeat(16 * 1024),
                                 "created_at": "2026-11-06T09:00:00Z"}))
                 .collect();
@@ -1179,6 +1190,35 @@ fn a_refusal_shows_one_short_line_of_zendesk_s_error() {
 }
 
 #[test]
+fn fetch_requires_results_and_comments_arrays() {
+    let vault = Memory::default();
+    vault.put(r#"{"access_token":"A"}"#).unwrap();
+    for (endpoint, key) in [("search.json", "results"), ("comments.json", "comments")] {
+        for reply in [json!({}), json!({key: {}}), json!({key: []})] {
+            let valid = reply[key].is_array();
+            let (base, _) = fake(Box::new(move |_, path, _| {
+                let body = if path.contains(endpoint) {
+                    reply.clone()
+                } else if path.contains("search.json") {
+                    json!({"results": [{"id": 7}]})
+                } else if path.ends_with("/users/me.json") {
+                    json!({"user": {"id": 1}})
+                } else {
+                    json!({"groups": []})
+                };
+                (200, body)
+            }));
+            let result = crate::tickets::fetch(&account(&base, &vault), &serde_json::Map::new());
+            if valid {
+                assert!(result.is_ok(), "empty {key} is valid");
+            } else {
+                assert_eq!(result.unwrap_err().code, "HTTP", "malformed {key}");
+            }
+        }
+    }
+}
+
+#[test]
 fn fetch_without_a_sign_in_says_so() {
     let vault = Memory::default();
     let failure = crate::tickets::fetch(
@@ -1231,6 +1271,31 @@ fn logout_revokes_and_forgets() {
         (seen[0].0.as_str(), seen[0].1.as_str(), seen[0].2.as_str()),
         ("DELETE", "/api/v2/oauth/tokens/current.json", "Bearer A1")
     );
+}
+
+#[test]
+fn logout_recovers_only_independently_usable_access_tokens() {
+    for (raw, expected) in [
+        (
+            r#"{"access_token":"OLD","expires_at":"invalid"}"#,
+            vec!["Bearer OLD"],
+        ),
+        (
+            r#"{"access_token":"not a token","expires_at":"invalid"}"#,
+            vec![],
+        ),
+        (r#"{"refresh_token":"OLD"}"#, vec![]),
+    ] {
+        let (base, seen) = fake(Box::new(|_, _, _| (204, Value::Null)));
+        let vault = Memory::default();
+        vault.put(&format!("v1:{}", oauth::encode(raw))).unwrap();
+        let helper = account(&base, &vault);
+        assert_eq!(helper.status().unwrap_err().code, "CREDENTIAL_DAMAGED");
+        assert!(seen.lock().unwrap().is_empty());
+        assert_eq!(helper.logout().unwrap()["state"], "signed_out");
+        assert!(vault.held().is_none());
+        assert_eq!(revoked(&seen), expected);
+    }
 }
 
 /// The reported case: the sign-in is in a locked keyring and its unlock

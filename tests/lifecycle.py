@@ -53,6 +53,97 @@ ShellRoot {
     blockAllReads: true
     printErrors: false
   }
+  readonly property var store: Plugin.TicketStore
+  FileView {
+    id: markers
+    path: Plugin.TicketStore.stateHome + "/foamy-zendesk/read-acme.zendesk.com.json"
+    blockAllReads: true
+    blockWrites: true
+    printErrors: false
+  }
+  FileView { id: scenario; path: Quickshell.env("FOAMY_OUT") + "/scenario"; blockWrites: true; printErrors: false }
+  function refreshWith(mode, done) {
+    scenario.setText(mode)
+    store.refresh()
+    wait.waitFor(function() { return !store.loading }, 10000, function(ok) {
+      if (!ok) { shell.fail("refresh timed out: " + mode); return }
+      done()
+    })
+  }
+  function checkExternalEdits() {
+    var edits = ["{later damage", '{"version":1, "read":{"5":{"revision":51,"at":1}}}']
+    function next() {
+      if (!edits.length) {
+        console.log("FOAMY DONE inbox refresh and marker recovery passed")
+        Qt.quit()
+        return
+      }
+      markers.setText('{"version":1,"read":{}}')
+      Plugin.ZendeskAccount.check()
+      wait.waitFor(function() { return store.loaded && !store.loading }, 10000, function(ok) {
+        if (!ok) { shell.fail("account did not reload the marker file"); return }
+        store.markRead("5")
+        var replacement = edits.shift()
+        markers.setText(replacement)
+        wait.waitFor(function() { return !store.saveTimer.running && store.saveError !== "" }, 2000, function(warned) {
+          markers.reload()
+          if (markers.text() !== replacement) { shell.fail("pending save replaced a later edit"); return }
+          if (!warned || store.unreadCount !== 0) { shell.fail("later edit lost the warning or in-memory mark"); return }
+          // Even restoring the original bytes does not give a failed writer ownership.
+          var repaired = '{"version":1,"read":{}}'
+          markers.setText(repaired)
+          store.markUnread("5")
+          refreshWith("healthy", function() {
+            Plugin.ZendeskAccount.state = "signed_out"
+            markers.reload()
+            if (markers.text() !== repaired) { shell.fail("refresh reclaimed the repaired file before reload"); return }
+            next()
+          })
+        })
+      })
+    }
+    next()
+  }
+  function checkRefreshes() {
+    var cases = ["missing results", "missing comments", "bad ticket", "bad comment", "zero comment ID"]
+    function next() {
+      if (cases.length) {
+        var mode = cases.shift()
+        refreshWith(mode, function() {
+          var ticket = store.state.tickets["5"]
+          if (!ticket || ticket.body !== "Hi" || store.unreadCount !== 1 || !store.failures || store.error === "") {
+            shell.fail(mode + " did not fail the fetch and preserve the unread conversation"); return
+          }
+          next()
+        })
+        return
+      }
+      store.markRead("5")
+      refreshWith("healthy", function() {
+        var keptInMemory = store.error === "" && store.unreadCount === 0 && store.saveError !== ""
+        // Switching account flushes a pending save before releasing the file.
+        Plugin.ZendeskAccount.state = "signed_out"
+        markers.reload()
+        if (markers.text() !== "{damaged") { shell.fail("refresh overwrote the damaged marker file"); return }
+        if (!keptInMemory) { shell.fail("refresh lost the in-memory marker or its save warning"); return }
+        markers.setText(JSON.stringify({version: 1, note: "Blå", read: {"5": {revision: 51, at: Date.now()}}}))
+        Plugin.ZendeskAccount.check()
+        wait.waitFor(function() { return store.loaded && !store.loading }, 10000, function(ok) {
+          if (!ok || store.unreadCount !== 0 || store.saveError !== "") { shell.fail("repaired markers were not loaded"); return }
+          store.markUnread("5")
+          Plugin.ZendeskAccount.state = "signed_out"
+          wait.waitFor(function() {
+            markers.reload()
+            return JSON.parse(markers.text()).read["5"].revision === 50
+          }, 5000, function(saved) {
+            if (!saved) { shell.fail("repaired marker file did not resume saving"); return }
+            shell.checkExternalEdits()
+          })
+        })
+      })
+    }
+    next()
+  }
   function savedOverride() {
     overrideProbe.reload()
     return overrideProbe.text()
@@ -78,6 +169,7 @@ ShellRoot {
           shell.fail("resuming snooze did not save")
           return
         }
+        markers.setText("{damaged")
         Plugin.ZendeskAccount.configure({ address: "acme", clientId: "foamy", port: 47823 })
         wait.waitFor(function() {
           return Plugin.TicketStore.loaded || (Plugin.TicketStore.failures > 0 && !Plugin.TicketStore.loading)
@@ -86,8 +178,7 @@ ShellRoot {
             shell.fail("fetch after initial snooze failed: loaded=" + Plugin.TicketStore.loaded + " error=" + Plugin.TicketStore.error)
             return
           }
-          console.log("FOAMY DONE snooze before fetch passed")
-          Qt.quit()
+          shell.checkRefreshes()
         })
       })
     })
@@ -718,7 +809,7 @@ ShellRoot {
         wait.waitFor(function() { return store.loaded && store.host === "okacct.zendesk.com" }, 5000, function(loadedOk) {
           check(loadedOk, "okacct loaded")
           // Also simulate a late saveFailed callback arriving with no matching current-generation save.
-          store.readFile.saveFailed(0)
+          store.markerWriter.saveFailed(0)
           check(!shell.sawTransientSaveFailure && !store.readSaveFailed,
                 "previous account save failure never sets readSaveFailed on new account (transient=" + shell.sawTransientSaveFailure + ", now=" + store.readSaveFailed + ")")
           // Repeated unchanged saves on this account must not hide the next account's write error.
@@ -749,12 +840,14 @@ ShellRoot {
 """
 
 
-def _zendesk_payload(path):
+def _zendesk_payload(path, scenario):
     if path == "/api/v2/users/me.json":
         return {"user": {"id": 7, "name": "Alex", "email": "alex@acme.com"}}
     if "groups.json" in path:
         return {"groups": []}
     if path.startswith("/api/v2/search.json"):
+        if scenario == "missing results":
+            return {}
         return {
             "results": [
                 {
@@ -764,16 +857,23 @@ def _zendesk_payload(path):
                     "status": "open",
                     "assignee_id": 7,
                     "requester_id": 9,
-                    "updated_at": "2026-11-06T09:40:00Z",
+                    "updated_at": "2026-11-06T10:40:00Z"
+                    if scenario in ("missing comments", "bad comment", "zero comment ID")
+                    else "2026-11-06T09:40:00Z",
                 }
-            ],
+            ]
+            + ([{"subject": "No ID"}] if scenario == "bad ticket" else []),
             "count": 1,
         }
     if path.startswith("/api/v2/tickets/5/comments.json"):
+        if scenario == "missing comments":
+            return {}
+        if scenario == "bad comment":
+            return {"comments": [{"id": 53, "created_at": "2026-11-06T10:40:00Z"}, {"id": 54}]}
         return {
             "comments": [
                 {
-                    "id": 51,
+                    "id": 0 if scenario == "zero comment ID" else 51,
                     "author_id": 9,
                     "public": True,
                     "plain_body": "Hi",
@@ -786,7 +886,7 @@ def _zendesk_payload(path):
     return {}
 
 
-def _serve_zendesk(listener, stop):
+def _serve_zendesk(listener, stop, scenario):
     while not stop.is_set():
         try:
             conn, _ = listener.accept()
@@ -804,7 +904,7 @@ def _serve_zendesk(listener, stop):
                 head += chunk
             parts = head.decode("utf-8", "replace").split(" ")
             path = parts[1] if len(parts) > 1 else ""
-            raw = json.dumps(_zendesk_payload(path)).encode()
+            raw = json.dumps(_zendesk_payload(path, scenario.read_text() if scenario.exists() else "")).encode()
             header = (
                 f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                 f"Content-Length: {len(raw)}\r\nConnection: close\r\n\r\n"
@@ -832,8 +932,6 @@ def check_snooze_before_first_fetch():
     listener.settimeout(0.2)
     stop = threading.Event()
     port = listener.getsockname()[1]
-    thread = threading.Thread(target=_serve_zendesk, args=(listener, stop), daemon=True)
-    thread.start()
     old_umask = os.umask(0o022)
     run = harness.Run(
         harness.test_host(),
@@ -842,6 +940,8 @@ def check_snooze_before_first_fetch():
         prefix="foamy-zendesk-snooze-",
         fakebin={"secret-tool": FAKE_SECRET_TOOL},
     )
+    thread = threading.Thread(target=_serve_zendesk, args=(listener, stop, run.out / "scenario"), daemon=True)
+    thread.start()
     fresh_state = run.root / "fresh-state"
     run.env["XDG_STATE_HOME"] = str(fresh_state)
     run.env["FOAMY_ZENDESK_BASE_URL"] = f"http://127.0.0.1:{port}"
@@ -1057,7 +1157,20 @@ ShellRoot {
     layoutConfig: ({right: [Object.assign({id: "foamy.zendesk"}, panel.settings)]})
   }
 
-  // A sign-in nobody cancels returns its reply.
+  // A damaged stored item stays available until an explicit sign-in replaces it.
+  function recoverDamaged(next) {
+    oldItem.setText("v1:%broken")
+    account.check()
+    settled(function() {
+      var view = panel.popup.bodyItem
+      view.editingSettings = true
+      var button = find(view.settingsPage, "accountButton")
+      check(account.state === "error" && account.error !== "" && stored() === "v1:%broken"
+            && button && button.visible && button.active, "damaged credential offers sign-in and preserves the item")
+      normalReturn(function() { view.editingSettings = false; next() })
+    })
+  }
+
   function normalReturn(next) {
     start(function() {
       var n = browse("full")
@@ -1411,7 +1524,7 @@ ShellRoot {
       check(ok, "the real helper finds no sign-in (" + account.state + ": " + account.error + ")")
       panel.openSettings()
       panel.popup.bodyItem.editingSettings = false
-      var steps = [acceptedAfterCancel, normalReturn, cancelBefore, cancelCrossing, cancelAfter, cancelBeforeSave, cancelAfterSave, lostReply,
+      var steps = [acceptedAfterCancel, recoverDamaged, cancelBefore, cancelCrossing, cancelAfter, cancelBeforeSave, cancelAfterSave, lostReply,
                    unanswered, signOutWhileFinishing, configureWhileFinishing, moveAfterSignOut, staleUnavailable, replyOrder]
       var at = 0
       function next() {
