@@ -200,8 +200,10 @@ backslashes. The helper checks the 8,192-byte storage limit before writing.
 If only the cached profile exceeds that limit, sign-in and renewal store the
 token pair. The profile is then available when Zendesk is reachable.
 The helper reads plain JSON credentials in place, including those from earlier releases.
-A profile change alone leaves these entries untouched. If an earlier version
-already lost the sign-in, sign in again. Access tokens are refreshed when they
+A profile change alone leaves these entries untouched. If the stored credential
+is damaged, the panel reports the error. Sign in again to replace it. On
+explicit sign-out or successful replacement, the helper still attempts to revoke
+a readable, valid old access token. Access tokens are refreshed when they
 expire, and the new pair is stored before it is used (Zendesk invalidates the
 old one). An expired refresh token shows "Sign-in expired". A new pair the
 keyring can't store, at sign-in or on a refresh, is revoked at once: sign-in
@@ -257,10 +259,14 @@ Failures back off (2×, 4×, … up to 15 minutes) and keep the last inbox. Read
 markers live in `$XDG_STATE_HOME/foamy-zendesk/read-<host>.json`, such as
 `read-acme.zendesk.com.json` (private directory); markers of tickets that left
 the inbox are kept 30 days, and at most the 2000 most recently marked are
-loaded. A read file that exists but can't be read is left alone, and one
-that can't be written (a full or read-only disk) isn't saved: either way the
-notice bar says **Can't save read markers**, and markers last until the shell
-restarts or the account changes.
+loaded. Before writing, the helper compares up to 1 MiB of current file data
+with the bytes last loaded or successfully saved. A changed, damaged, missing
+or unreadable file stops further writes for that account session. If the file
+was originally absent, another writer creating it also stops the save. The
+notice bar shows **Can't save read markers** and the session keeps its markers
+in memory. Repair the file and restart the shell to load it again. A separate
+writer can still change the file between the check and the atomic replacement.
+A full or read-only disk also shows the save warning.
 
 Requirements: `secret-tool` (libsecret) with a running keyring (Omarchy's
 gnome-keyring). HTTPS needs AES, carry-less multiply, AVX2, BMI2 and ADX on
@@ -386,28 +392,9 @@ KIT=../foamy-kit   # a foamy-kit checkout at the version in foamy-kit.lock
 kit/native/build-native.sh . --test     # fmt, clippy, cargo test
 kit/native/build-native.sh .            # rebuild bin/<arch>/ and native/native.pin
 kit/native/build-native.sh . --verify   # byte-identical clean rebuild
-FOAMY_HOST_45=/usr/share/omarchy/shell python3 $KIT/preview/render.py . \
-  --host 4.5 --out /tmp/foamy-zendesk-preview
+python3 "$KIT/preview/render.py" . --out /tmp/foamy-zendesk-preview
 ```
 
-The preview covers tickets (one read), expanded content, a waiting inbox,
-Mark all as read, hidden read tickets, grouped waiting tickets, signed out,
-loading, failed and offline states, an empty inbox, settings (signed in and
-signed out), the schedule, outside the schedule, a narrow popup, keyboard
-focus and scrolling, and Wide: the overview, a selected ticket, a waiting
-update, keyboard focus on the overview and on the conversation, an empty
-inbox and settings. The "stress" states load a realistic, untidy inbox
-(`preview/Stress.js`), with more states per part of the UI: the rows and the
-open card, the reading pane (quoted mail, long comments), the overview, each
-account state and every notice. Render with `--theme light` to check the
-light palette.
-`FOAMY_KIT` overrides the kit path used by runtime tests (default: a sibling
-`foamy-kit`, else `~/GitHub/Personal/foamy-kit`).
-
-Shared components are copied from foamy-kit and pinned by `foamy-kit.lock`.
-Change the kit source and sync; never edit its stamped copies here.
-
-The tests run on Omarchy 4.5, the installed `/usr/share/omarchy/shell`
-(`FOAMY_HOST_45` picks another 4.5 tree). QML is formatted with Qt 6.12's
-`qmlformat` and the kit's `.qmlformat.ini`, which keeps `Panel.qml`'s typed
-`void` IPC methods; the runtime test loads and exercises that file.
+Set `FOAMY_KIT` to select a different kit checkout. The runtime harness selects
+the installed or configured test host. Use `--theme light` with the preview
+renderer to inspect the light palette.

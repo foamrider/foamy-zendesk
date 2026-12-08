@@ -91,6 +91,7 @@
   "Solved": "Solved",
   "That value isn't allowed.": "That value isn't allowed.",
   "The Zendesk helper failed.": "The Zendesk helper failed.",
+  "The stored Zendesk sign-in is damaged. Sign in again to replace it.": "The stored Zendesk sign-in is damaged. Sign in again to replace it.",
   "The Zendesk sign-in has expired. Sign in again.": "The Zendesk sign-in has expired. Sign in again.",
   "This plugin's helper isn't available for this CPU.": "This plugin's helper isn't available for this CPU.",
   "To": "To",

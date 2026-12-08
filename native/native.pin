@@ -6,6 +6,6 @@ crate native
 binary foamy-zendesk-helper
 toolchain 1.99.1
 kit 0.19.0
-source 21e5111dccfeab0022df356a11f1cc9323365aa8d364aad50bed59f126e2f916
-97e9a054e420798c57aa2ecef3d00095ce0ac5c7b885fe8b4d19d383f6101286  bin/aarch64/foamy-zendesk-helper
-6d56cd6e48c684ace3f7092009efed037de2dfe4b6e276c3917c5b71561201f2  bin/x86_64/foamy-zendesk-helper
+source d8dc0f861d09d1403af01543658d2bd0d1e180a90ac476c2b5f91de9e1b9b1b8
+a41cffcfabccf8652e30095c539299b67c621c7d48a23479c1e00eb586380f7e  bin/aarch64/foamy-zendesk-helper
+951a1a1e4e00372998e46a80900e1aa84876ae3d904fb22fe4bdf998841a8159  bin/x86_64/foamy-zendesk-helper

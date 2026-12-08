@@ -36,12 +36,12 @@ var MAX_BODY = 2 * 16384 + 1
 // One ticket from the helper's `fetch` reply, merged with what we had:
 // "unchanged"/"deferred" tickets keep their earlier comments.
 function ticketFrom(raw, previous) {
-  if (!raw || typeof raw !== "object" || !/^[0-9]{1,15}$/.test(String(raw.id))) throw new Error("Invalid ticket");
+  if (!raw || (typeof raw.id !== "string" && typeof raw.id !== "number") || !/^[0-9]{1,15}$/.test(String(raw.id))) throw new Error("Invalid ticket");
   var history = previous ? previous.history : [];
-  if (Array.isArray(raw.comments)) {
-    history = raw.comments.filter(function(comment) {
-      return comment && Number.isSafeInteger(comment.id) && Number.isSafeInteger(comment.created);
-    }).slice(0, MAX_HISTORY).map(function(comment) {
+  if (raw.comments !== undefined) {
+    if (!Array.isArray(raw.comments)) throw new Error("Invalid comments");
+    history = raw.comments.slice(0, MAX_HISTORY).map(function(comment) {
+      if (!comment || !Number.isSafeInteger(comment.id) || comment.id <= 0 || !Number.isSafeInteger(comment.created)) throw new Error("Invalid comment");
       return { eventId: raw.id + ":" + comment.id, revision: comment.id, received: comment.created,
                sender: shown(comment.author, 256) || "?", body: shown(comment.body, MAX_BODY),
                mine: comment.mine === true, internal: comment.public === false };
@@ -413,12 +413,16 @@ function restore(state, batch) {
 var MAX_MARKERS = 2000
 function parseReadState(text) {
   var doc = null;
-  try { doc = JSON.parse(text || "{}"); } catch (e) { return {}; }
-  var source = doc && doc.read && typeof doc.read === "object" ? doc.read : {};
-  var valid = Object.keys(source).filter(function(id) {
-    var entry = source[id];
-    return /^[0-9]{1,15}$/.test(id) && entry && Number.isSafeInteger(entry.revision) && Number.isFinite(entry.at);
-  });
+  try { doc = JSON.parse(text); } catch (e) { return null; }
+  if (!doc || (doc.version !== undefined && doc.version !== 1) ||
+      !doc.read || typeof doc.read !== "object" || Array.isArray(doc.read)) return null;
+  var source = doc.read;
+  var valid = Object.keys(source);
+  for (var key of valid) {
+    var entry = source[key];
+    if (!/^[0-9]{1,15}$/.test(key) || !entry || !Number.isSafeInteger(entry.revision) ||
+        !Number.isFinite(entry.at) || (entry.ignoreOwn !== undefined && !Number.isSafeInteger(entry.ignoreOwn))) return null;
+  }
   valid.sort(function(a, b) { return source[b].at - source[a].at; });
   var read = {};
   for (var id of valid.slice(0, MAX_MARKERS)) {

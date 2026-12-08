@@ -28,6 +28,13 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 pub const MAX_STORED: usize = 8192;
 const MAX_OUTPUT: usize = 64 * 1024;
 
+pub fn damaged() -> Failure {
+    Failure::coded(
+        "CREDENTIAL_DAMAGED",
+        "The stored Zendesk sign-in is damaged. Sign in again to replace it.",
+    )
+}
+
 pub fn too_large() -> Failure {
     unavailable("the credential exceeds secret-tool's 8192-byte storage limit")
 }
@@ -162,7 +169,9 @@ impl Vault for SecretTool {
     fn get(&self) -> Result<Option<String>, Failure> {
         let output = SecretTool::run(self.command("lookup"))?;
         if output.success() {
-            return Ok(Some(output.stdout_lossy()));
+            return String::from_utf8(output.stdout)
+                .map(Some)
+                .map_err(|_| damaged());
         }
         // A missing or broken keyring says why.
         if !silent_miss(&output) {
