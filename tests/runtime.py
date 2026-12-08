@@ -203,7 +203,7 @@ ShellRoot {
     return JSON.parse(found.slice("--hint=string:omarchy-actions:".length));
   }
   Connections {
-    target: Plugin.TicketStore.readFile
+    target: Plugin.TicketStore.markerWriter
     function onSaved() { shell.saves++; }
   }
   Connections {

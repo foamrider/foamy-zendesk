@@ -72,17 +72,48 @@ pub fn epoch_ms(text: &str) -> Option<i64> {
     {
         return None;
     }
-    let n = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    fn decimal(field: &str) -> Option<i64> {
+        field
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| field.parse().ok())?
+    }
+    let n = |range: std::ops::Range<usize>| decimal(text.get(range)?);
     let (year, month, day) = (n(0..4)?, n(5..7)?, n(8..10)?);
     let (hour, minute, second) = (n(11..13)?, n(14..16)?, n(17..19)?);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    let last_day = match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    if !(1..=last_day).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
+    let tail = text.get(19..)?;
+    let (fraction, zone) = tail.split_at(tail.find(['Z', '+', '-'])?);
+    let mut millis = 0;
+    if !fraction.is_empty() {
+        let digits = fraction.strip_prefix('.')?;
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        for (digit, place) in digits.bytes().zip([100, 10, 1]) {
+            millis += i64::from(digit - b'0') * place;
+        }
+    }
+    let offset = match zone.as_bytes() {
+        b"Z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (hours, minutes) = (decimal(zone.get(1..3)?)?, decimal(zone.get(4..6)?)?);
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            (hours * 60 + minutes) * if *sign == b'+' { 1 } else { -1 }
+        }
+        _ => return None,
+    };
     // Days from civil (Howard Hinnant's algorithm).
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -91,7 +122,7 @@ pub fn epoch_ms(text: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    Some(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000)
+    Some(((days * 24 + hour) * 60 + minute - offset) * 60_000 + second * 1000 + millis)
 }
 
 fn status(raw: &str) -> &'static str {
@@ -189,6 +220,17 @@ fn clip(text: &str) -> String {
     out
 }
 
+fn unexpected() -> Failure {
+    Failure::coded("HTTP", "Zendesk sent an unexpected reply.")
+}
+
+fn required_array<'a>(body: &'a Value, field: &str) -> Result<&'a [Value], Failure> {
+    body[field]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(unexpected)
+}
+
 /// One page of a search (the most recently updated first), and whether
 /// Zendesk has more results than it.
 fn search(account: &Account, access: &str, query: &str) -> Result<(Vec<Value>, bool), Failure> {
@@ -200,24 +242,25 @@ fn search(account: &Account, access: &str, query: &str) -> Result<(Vec<Value>, b
             encode(query)
         ),
     )?;
-    let page = body["results"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
+    let page = required_array(&body, "results")?;
     let more = body["next_page"].is_string()
         || body["count"]
             .as_u64()
             .is_some_and(|count| count > page.len() as u64);
-    let tickets = page
-        .iter()
-        .filter(|r| {
-            r.get("result_type")
-                .and_then(Value::as_str)
-                .unwrap_or("ticket")
-                == "ticket"
-        })
-        .cloned()
-        .collect();
+    let mut tickets = Vec::new();
+    for row in page {
+        if let Some(kind) = row.get("result_type")
+            && kind.as_str().ok_or_else(unexpected)? != "ticket"
+        {
+            continue;
+        }
+        if let Some(updated) = row.get("updated_at")
+            && updated.as_str().and_then(epoch_ms).is_none()
+        {
+            return Err(unexpected());
+        }
+        tickets.push(row.clone());
+    }
     Ok((tickets, more))
 }
 
@@ -291,9 +334,11 @@ pub fn fetch(account: &Account, known: &Map<String, Value>) -> Result<Value, Fai
         let (page, more) = search(account, &access, query)?;
         tickets_cut |= more;
         for ticket in page {
-            if let Some(id) = id_of(&ticket["id"]) {
-                found.entry(id).or_insert(ticket);
-            }
+            // The panel keys tickets by at most 15 decimal digits.
+            let id = id_of(&ticket["id"])
+                .filter(|id| *id < 1_000_000_000_000_000)
+                .ok_or_else(unexpected)?;
+            found.entry(id).or_insert(ticket);
         }
     }
     let mut tickets: Vec<Value> = found.into_values().collect();
@@ -321,20 +366,21 @@ pub fn fetch(account: &Account, known: &Map<String, Value>) -> Result<Value, Fai
             &access,
             &format!("/api/v2/tickets/{id}/comments.json?sort_order=desc&per_page={COMMENTS}"),
         )?;
-        let list: Vec<Value> = body["comments"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| {
-                Some(json!({
-                    "id": id_of(&c["id"])?,
+        let list: Vec<Value> = required_array(&body, "comments")?
+            .iter()
+            .map(|c| {
+                // JavaScript read revisions must be exact; zero means no comment was read.
+                let id = id_of(&c["id"]).filter(|id| (1..=9_007_199_254_740_991).contains(id)).ok_or_else(unexpected)?;
+                let created = c["created_at"].as_str().and_then(epoch_ms).ok_or_else(unexpected)?;
+                Ok(json!({
+                    "id": id,
                     "author_id": c["author_id"].clone(),
                     "public": c["public"].as_bool().unwrap_or(true),
-                    "created": epoch_ms(c["created_at"].as_str()?)?,
+                    "created": created,
                     "body": clip(&tidy(c["plain_body"].as_str().or(c["body"].as_str()).unwrap_or(""))),
                 }))
             })
-            .collect();
+            .collect::<Result<_, Failure>>()?;
         let cost: usize = list
             .iter()
             .map(|c| c["body"].to_string().len() + COMMENT_OVERHEAD)
@@ -419,6 +465,15 @@ mod tests {
         assert_eq!(epoch_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(epoch_ms("2026-11-06T19:02:11Z"), Some(1_793_991_731_000));
         assert_eq!(epoch_ms("2000-02-29T12:00:00Z"), Some(951_825_600_000));
+        for invalid in [
+            "2026-02-30T09:40:00Z",
+            "2026-11-06T-1:40:00Z",
+            "2026-11-06T09:40:00broken",
+            "2026-11-06T09:40:00.+02:00",
+        ] {
+            assert_eq!(epoch_ms(invalid), None, "{invalid}");
+        }
+        assert_eq!(epoch_ms("1970-01-01T01:00:00.125+01:00"), Some(125));
         assert_eq!(epoch_ms("not a date"), None);
         assert_eq!(epoch_ms("2026-13-01T00:00:00Z"), None);
     }
