@@ -296,7 +296,9 @@ QtObject {
       return false
     }
     let reply = lastReply(text)
-    if (!reply) {
+    // A logout receipt can confirm only that the credential is gone.
+    let states = keepSignedIn === undefined ? ["signed_out", "expired", "signed_in"] : ["signed_out"]
+    if (!reply || (reply.ok === true && !states.includes(reply.state))) {
       state = signedIn || keepSignedIn ? "signed_in" : "error"
       if (!signedIn) {
         user = null
@@ -403,11 +405,24 @@ QtObject {
       apply("", reconcileCode)
   }
 
+  // Native login reports a verified profile only after the keyring write succeeds.
+  function loginReceipt(text) {
+    let reply = lastReply(text)
+    if (!reply || reply.ok === false)
+      return reply
+    if (reply.ok !== true || reply.state !== "signed_in" || reply.verified !== true || reply.error !== undefined)
+      return null
+    let profile = reply.user
+    if (!profile || typeof profile.name !== "string" || typeof profile.email !== "string")
+      return null
+    return reply
+  }
+
   function finishLogin(code) {
     if (!loginInFlight)
       return
     let last = loginLastLine
-    let reply = lastReply(last)
+    let reply = loginReceipt(last)
     // Asked to stop, and it never reported the browser's answer.
     let cancelled = signInPhase === "cancelling"
     signInPhase = "idle"

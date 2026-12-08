@@ -149,6 +149,7 @@ ShellRoot {
   // auth-status reads it, then waits for its gate file when one is named.
   property string mockLogin: "before"
   property string mockStatusGate: ""
+  property string mockReceipt: ""
   property var mockCalls: []
   // Every state the account passes through while recording.
   property var seenStates: null
@@ -169,12 +170,13 @@ ShellRoot {
     + "auth-login) trap 'exit 143' TERM; "
     + "if [ \"$MOCK_LOGIN\" != before ]; then printf stored > \"$key\"; printf saved > \"$dir/saved-$addr\"; fi; "
     + "[ \"$MOCK_LOGIN\" = timeout ] && exit 124; "
+    + "if [ -n \"$MOCK_RECEIPT\" ]; then printf '%s\\n' \"$MOCK_RECEIPT\"; exit 0; fi; "
     + "read -r request; exit 1 ;; "
     + "auth-logout) rm -f \"$key\"; echo '{\"ok\":true,\"state\":\"signed_out\"}' ;; "
     + "esac"
   function mockHelper(args) {
     shell.mockCalls = shell.mockCalls.concat([args[0]])
-    return ["env", "MOCK_LOGIN=" + shell.mockLogin, "MOCK_GATE=" + shell.mockStatusGate, "sh", "-c", shell.mockScript, "mock"].concat(args)
+    return ["env", "MOCK_LOGIN=" + shell.mockLogin, "MOCK_GATE=" + shell.mockStatusGate, "MOCK_RECEIPT=" + shell.mockReceipt, "sh", "-c", shell.mockScript, "mock"].concat(args)
   }
   FileView {
     id: mockProbe
@@ -286,7 +288,13 @@ ShellRoot {
                             && shell.seenStates.indexOf("signed_in") < 0 && shell.mockCalls.join(",") === "auth-login,auth-status,auth-status",
                             "a reconciliation for the previous account is not shown for the next: " + JSON.stringify([account.state, account.user, shell.seenStates, shell.mockCalls]))
                       shell.seenStates = null
-                      checkUnsettledLogins(done)
+                      checkUnsettledLogins([
+                        ["timeout", null],
+                        ["expired", {ok: true, state: "expired"}],
+                        ["offline", {ok: true, state: "signed_in", verified: false, user: null, error: "Offline"}],
+                        ["incomplete", {ok: true, state: "signed_in", verified: true, user: {name: "Incomplete"}}],
+                        ["contradictory", {ok: true, state: "signed_in", verified: true, user: {name: "", email: ""}, error: "Offline"}]
+                      ], done)
                     })
                   })
                 })
@@ -300,17 +308,24 @@ ShellRoot {
 
   // A sign-in that timed out after its save is signed in; a cancelled one
   // whose keyring can't be read says why instead of claiming signed out.
-  function checkUnsettledLogins(done) {
+  function checkUnsettledLogins(cases, done) {
+    var outcome = cases[0][0]
+    shell.mockReceipt = cases[0][1] ? JSON.stringify(cases[0][1]) : ""
     var account = Plugin.ZendeskAccount
-    shell.mockLogin = "timeout"
-    account.configure({address: "slow", clientId: "foamy", port: 47410})
+    shell.mockLogin = outcome
+    account.configure({address: outcome, clientId: "foamy", port: 47410})
     wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
       shell.mockCalls = []
       account.signIn()
       wait.waitFor(function() { return !account.busy && account.state !== "waiting" && account.state !== "checking" }, 5000, function(settled) {
         check(settled && account.signedIn && account.user && account.user.name === "Fresh" && account.error === ""
               && shell.mockCalls.join(",") === "auth-login,auth-status",
-              "a sign-in that timed out after its save is signed in: " + JSON.stringify([account.state, account.error, shell.mockCalls]))
+              "login with " + outcome + " reply reconciles the stored account: " + JSON.stringify([account.state, account.error, shell.mockCalls]))
+        if (cases.length > 1) {
+          checkUnsettledLogins(cases.slice(1), done)
+          return
+        }
+        shell.mockReceipt = ""
         account.configure({address: "locked", clientId: "foamy", port: 47410})
         wait.waitFor(function() { return !account.busy && account.state === "signed_out" }, 5000, function() {
           account.helperCommand = function(args) {
@@ -463,6 +478,11 @@ ShellRoot {
       account.clientId = "foamy"
       account.port = 47823
       account.state = "signed_in"
+      // A helper success must describe a supported state before it can finish logout.
+      account.user = { name: "Original" }
+      var accepted = account.apply(JSON.stringify({ok: true, state: "unexpected"}), 0, true)
+      check(!accepted && account.signedIn && account.user && account.user.name === "Original" && account.error !== "",
+            "a malformed logout reply keeps the signed-in account available for retry")
       var raw = Fixtures.tickets()[0]
       raw.subject = "Line one\n\n" + "s".repeat(120) + "😀end"
       raw.comments[0].body = "b".repeat(272) + "😀tail"
@@ -1195,7 +1215,7 @@ ShellRoot {
   // Deliver acceptance only after the helper reads Cancel. The delayed
   // final reply must finish this login without a status reconciliation.
   function acceptedAfterCancel(next) {
-    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Crossed"}})
+    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Crossed", email: ""}})
     account.helperCommand = function(args) {
       if (args[0] !== "auth-login")
         return shell.realHelper(args)
@@ -1340,7 +1360,7 @@ ShellRoot {
   // Lines before the final reply, and after it: only the reply settles,
   // also when the exit follows at once.
   function replyOrder(next) {
-    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Order"}})
+    var reply = JSON.stringify({ok: true, state: "signed_in", verified: true, user: {name: "Order", email: ""}})
     // Stand-ins only: the real helper's keyring holds no sign-in to check
     // or fetch for, and a check would answer signed out.
     var fetch = Plugin.TicketStore.helperCommand

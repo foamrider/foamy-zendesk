@@ -386,28 +386,9 @@ KIT=../foamy-kit   # a foamy-kit checkout at the version in foamy-kit.lock
 kit/native/build-native.sh . --test     # fmt, clippy, cargo test
 kit/native/build-native.sh .            # rebuild bin/<arch>/ and native/native.pin
 kit/native/build-native.sh . --verify   # byte-identical clean rebuild
-FOAMY_HOST_45=/usr/share/omarchy/shell python3 $KIT/preview/render.py . \
-  --host 4.5 --out /tmp/foamy-zendesk-preview
+python3 "$KIT/preview/render.py" . --out /tmp/foamy-zendesk-preview
 ```
 
-The preview covers tickets (one read), expanded content, a waiting inbox,
-Mark all as read, hidden read tickets, grouped waiting tickets, signed out,
-loading, failed and offline states, an empty inbox, settings (signed in and
-signed out), the schedule, outside the schedule, a narrow popup, keyboard
-focus and scrolling, and Wide: the overview, a selected ticket, a waiting
-update, keyboard focus on the overview and on the conversation, an empty
-inbox and settings. The "stress" states load a realistic, untidy inbox
-(`preview/Stress.js`), with more states per part of the UI: the rows and the
-open card, the reading pane (quoted mail, long comments), the overview, each
-account state and every notice. Render with `--theme light` to check the
-light palette.
-`FOAMY_KIT` overrides the kit path used by runtime tests (default: a sibling
-`foamy-kit`, else `~/GitHub/Personal/foamy-kit`).
-
-Shared components are copied from foamy-kit and pinned by `foamy-kit.lock`.
-Change the kit source and sync; never edit its stamped copies here.
-
-The tests run on Omarchy 4.5, the installed `/usr/share/omarchy/shell`
-(`FOAMY_HOST_45` picks another 4.5 tree). QML is formatted with Qt 6.12's
-`qmlformat` and the kit's `.qmlformat.ini`, which keeps `Panel.qml`'s typed
-`void` IPC methods; the runtime test loads and exercises that file.
+Set `FOAMY_KIT` to select a different kit checkout. The runtime harness selects
+the installed or configured test host. Use `--theme light` with the preview
+renderer to inspect the light palette.
